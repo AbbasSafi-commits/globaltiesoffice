@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { AlertCircle, CheckCircle2, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, RotateCcw, X } from 'lucide-react';
 import {
   collection,
   deleteDoc,
@@ -9,20 +9,28 @@ import {
   onSnapshot,
   orderBy,
   query,
+  serverTimestamp,
+  updateDoc,
+  where,
 } from 'firebase/firestore';
 import { ClientFormModal } from '../components/clients/ClientFormModal';
 import {
-  ClientQuickAddModal,
-  QuickAddTarget,
-} from '../components/clients/ClientQuickAddModal';
-import { ClientTable } from '../components/clients/ClientTable';
+  ClientTable,
+  InlineEditableField,
+  MissingFilterValue,
+} from '../components/clients/ClientTable';
 import {
-  ClientCompletenessMap,
-  CompletenessModuleKey,
-  fetchClientCompletenessForIds,
-  MissingFilterKey,
-} from '../components/clients/clientCompleteness';
-import { ClientRecord, logClientActivity } from '../components/clients/clientTypes';
+  CLIENT_STATUS_OPTIONS,
+  ClientRecord,
+  ClientStatus,
+  CNIC_REGEX,
+  logClientActivity,
+} from '../components/clients/clientTypes';
+import {
+  ClientLoginsPopover,
+  PopoverAnchorRect,
+} from '../components/logins/ClientLoginsPopover';
+import { recalculateAllClientLoginCounts } from '../components/logins/loginTypes';
 import { useAuth } from '../context/AuthContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 
@@ -32,31 +40,41 @@ interface ToastState {
   id: number;
   type: 'success' | 'error';
   message: string;
+  onUndo?: () => Promise<void>;
+}
+
+const FIELD_LABELS: Record<InlineEditableField, string> = {
+  name: 'Name',
+  fatherName: 'Father Name',
+  clientType: 'Client Type',
+  mobile: 'Mobile',
+  cnic: 'CNIC',
+  status: 'Status',
+};
+
+function getTimestampMillis(ts?: { toDate?: () => Date } | null): number {
+  if (!ts || typeof ts.toDate !== 'function') return 0;
+  return ts.toDate().getTime();
 }
 
 /**
  * Clients module page (/clients) backed by Firestore "clients" collection
- * with permission-aware UI controls, pagination, search, filters, and audit logging.
+ * with permission-aware inline cell editing, field clear + 5s Undo,
+ * Logins quick-view popover, Missing: Logins paginated query, search,
+ * Type & Status filters, and audit logging.
  */
 export function ClientsPage() {
-  const { profile, can } = useAuth();
+  const { profile, isSuperAdmin, can } = useAuth();
   const navigate = useNavigate();
   const currentUserEmail = (profile?.email || '').toLowerCase();
 
   const canAdd = can('clients', 'add');
   const canEdit = can('clients', 'edit');
   const canDelete = can('clients', 'delete');
-
-  const modulePerms = {
-    viewBusiness: can('business_details', 'view'),
-    addBusiness: can('business_details', 'add'),
-    viewDocuments: can('documents', 'view'),
-    addDocuments: can('documents', 'add'),
-    viewLogins: can('portal_logins', 'view'),
-    addLogins: can('portal_logins', 'add'),
-    viewLedger: can('ledger', 'view'),
-    addLedger: can('ledger', 'add'),
-  };
+  const canViewLogins = can('portal_logins', 'view');
+  const canAddLogins = can('portal_logins', 'add');
+  const canEditLogins = can('portal_logins', 'edit');
+  const canDeleteLogins = can('portal_logins', 'delete');
 
   const [clients, setClients] = useState<ClientRecord[]>([]);
   const [fetchLimit, setFetchLimit] = useState(PAGE_SIZE);
@@ -67,21 +85,28 @@ export function ClientsPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
-  const [missingFilter, setMissingFilter] = useState<MissingFilterKey>('all');
-
-  const [completenessMap, setCompletenessMap] = useState<ClientCompletenessMap>({});
-  const [quickAddTarget, setQuickAddTarget] = useState<QuickAddTarget | null>(null);
+  const [missingFilter, setMissingFilter] = useState<MissingFilterValue>('all');
 
   const [showAddModal, setShowAddModal] = useState(false);
-  const [editingClient, setEditingClient] = useState<ClientRecord | null>(null);
   const [deletingClient, setDeletingClient] = useState<ClientRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const [toast, setToast] = useState<ToastState | null>(null);
+  const [loginsPopover, setLoginsPopover] = useState<{
+    client: ClientRecord;
+    anchorRect: PopoverAnchorRect;
+    openAdd: boolean;
+  } | null>(null);
+  const [recalculatingLogins, setRecalculatingLogins] = useState(false);
 
-  const showToast = useCallback((type: 'success' | 'error', message: string) => {
-    setToast({ id: Date.now(), type, message });
-  }, []);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [undoBusy, setUndoBusy] = useState(false);
+
+  const showToast = useCallback(
+    (type: 'success' | 'error', message: string, onUndo?: () => Promise<void>) => {
+      setToast({ id: Date.now(), type, message, onUndo });
+    },
+    []
+  );
 
   useEffect(() => {
     if (!toast) return;
@@ -91,13 +116,27 @@ export function ClientsPage() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // Subscribe to newest-first client records (25 at a time)
+  // Reset pagination when Missing filter toggles
+  const handleMissingFilterChange = (val: MissingFilterValue) => {
+    setLoading(true);
+    setFetchLimit(PAGE_SIZE);
+    setMissingFilter(val);
+  };
+
+  // Subscribe to paginated client records (either all newest-first, or loginCount == 0 when Missing: Logins is active)
   useEffect(() => {
-    const clientsQuery = query(
-      collection(db, 'clients'),
-      orderBy('createdAt', 'desc'),
-      limit(fetchLimit + 1)
-    );
+    const useMissingLoginsQuery = missingFilter === 'logins' && canViewLogins;
+    const clientsQuery = useMissingLoginsQuery
+      ? query(
+          collection(db, 'clients'),
+          where('loginCount', '==', 0),
+          limit(fetchLimit + 1)
+        )
+      : query(
+          collection(db, 'clients'),
+          orderBy('createdAt', 'desc'),
+          limit(fetchLimit + 1)
+        );
 
     const unsubscribe = onSnapshot(
       clientsQuery,
@@ -110,6 +149,13 @@ export function ClientsPage() {
           id: docSnap.id,
           ...(docSnap.data() as Omit<ClientRecord, 'id'>),
         }));
+
+        // Sort filtered page newest-first in memory to avoid requiring a composite index
+        if (useMissingLoginsQuery) {
+          items.sort(
+            (a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt)
+          );
+        }
 
         setClients(items);
         setHasMore(moreAvailable);
@@ -128,67 +174,160 @@ export function ClientsPage() {
     );
 
     return () => unsubscribe();
-  }, [fetchLimit, showToast]);
+  }, [fetchLimit, missingFilter, canViewLogins, showToast]);
 
-  // Load completeness flags only for the currently loaded page of client IDs
-  const clientIdsKey = clients.map((c) => c.id).join(',');
-  useEffect(() => {
-    if (!clientIdsKey) {
-      setCompletenessMap({});
-      return;
-    }
-    let cancelled = false;
-    const ids = clientIdsKey.split(',');
-    fetchClientCompletenessForIds(ids, {
-      canViewBusiness: modulePerms.viewBusiness,
-      canViewDocuments: modulePerms.viewDocuments,
-      canViewLogins: modulePerms.viewLogins,
-      canViewLedger: modulePerms.viewLedger,
-    }).then((map) => {
-      if (!cancelled) {
-        setCompletenessMap(map);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    clientIdsKey,
-    modulePerms.viewBusiness,
-    modulePerms.viewDocuments,
-    modulePerms.viewLogins,
-    modulePerms.viewLedger,
-  ]);
-
-  const handleQuickAdd = (
+  /**
+   * Validates and persists an inline cell edit on a client document.
+   * Formats are validated only when a non-empty value is entered; Name cannot be empty.
+   */
+  const handleInlineSave = async (
     client: ClientRecord,
-    module: CompletenessModuleKey,
-    mode: 'add' | 'add_another'
-  ) => {
-    if (module === 'details') {
-      setEditingClient(client);
-      return;
+    field: InlineEditableField,
+    nextValue: string
+  ): Promise<boolean> => {
+    if (!canEdit) return false;
+
+    const val = nextValue.trim();
+    const prev = ((client[field] || '') as string).trim();
+    if (val === prev) return true;
+
+    if (field === 'name' && !val) {
+      showToast('error', 'Client Name cannot be empty.');
+      return false;
     }
-    setQuickAddTarget({ client, module, mode });
+    if (field === 'name' && val.length > 120) {
+      showToast('error', 'Client Name must be 120 characters or fewer.');
+      return false;
+    }
+    if (field === 'fatherName' && val.length > 120) {
+      showToast('error', 'Father Name must be 120 characters or fewer.');
+      return false;
+    }
+    if (field === 'clientType' && val.length > 80) {
+      showToast('error', 'Client Type must be 80 characters or fewer.');
+      return false;
+    }
+    if (field === 'mobile' && val.length > 30) {
+      showToast('error', 'Mobile number must be 30 characters or fewer.');
+      return false;
+    }
+    if (field === 'cnic' && val && !CNIC_REGEX.test(val)) {
+      showToast('error', 'CNIC Number must follow the format 00000-0000000-0.');
+      return false;
+    }
+    if (
+      field === 'status' &&
+      val &&
+      !CLIENT_STATUS_OPTIONS.includes(val as ClientStatus)
+    ) {
+      showToast('error', 'Invalid status value.');
+      return false;
+    }
+
+    const clientPath = `clients/${client.id}`;
+    const updatePayload: Record<string, unknown> = {
+      [field]: val,
+      updatedAt: serverTimestamp(),
+      updatedBy: currentUserEmail,
+    };
+    if (field === 'name') {
+      updatePayload.nameLower = val.toLowerCase();
+    }
+
+    try {
+      try {
+        await updateDoc(doc(db, 'clients', client.id), updatePayload);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, clientPath);
+      }
+
+      const displayClientName = field === 'name' ? val : client.name;
+      await logClientActivity({
+        userEmail: currentUserEmail,
+        action: 'updated_client',
+        targetId: client.id,
+        details: val
+          ? `Updated ${FIELD_LABELS[field]} for client "${displayClientName}"`
+          : `Cleared ${FIELD_LABELS[field]} for client "${displayClientName}"`,
+      });
+
+      return true;
+    } catch (err) {
+      console.error('Inline cell save failed:', err);
+      showToast('error', `Could not update ${FIELD_LABELS[field]}.`);
+      return false;
+    }
   };
 
-  const handleQuickAddSaved = (
-    clientId: string,
-    module: Exclude<CompletenessModuleKey, 'details'>,
-    message: string
-  ) => {
-    setCompletenessMap((prev) => ({
-      ...prev,
-      [clientId]: {
-        business: prev[clientId]?.business ?? false,
-        documents: prev[clientId]?.documents ?? false,
-        logins: prev[clientId]?.logins ?? false,
-        services: prev[clientId]?.services ?? false,
-        ledger: prev[clientId]?.ledger ?? false,
-        [module]: true,
-      },
-    }));
-    showToast('success', message);
+  /**
+   * Immediately clears a single optional cell value and shows a 5-second Undo toast.
+   */
+  const handleClearField = async (
+    client: ClientRecord,
+    field: Exclude<InlineEditableField, 'name'>
+  ): Promise<void> => {
+    if (!canEdit) return;
+    const previousValue = ((client[field] || '') as string).trim();
+    if (!previousValue) return;
+
+    const clientPath = `clients/${client.id}`;
+    try {
+      try {
+        await updateDoc(doc(db, 'clients', client.id), {
+          [field]: '',
+          updatedAt: serverTimestamp(),
+          updatedBy: currentUserEmail,
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, clientPath);
+      }
+
+      await logClientActivity({
+        userEmail: currentUserEmail,
+        action: 'updated_client',
+        targetId: client.id,
+        details: `Cleared ${FIELD_LABELS[field]} for client "${client.name}"`,
+      });
+
+      showToast(
+        'success',
+        `Cleared ${FIELD_LABELS[field]} for ${client.name}.`,
+        async () => {
+          await updateDoc(doc(db, 'clients', client.id), {
+            [field]: previousValue,
+            updatedAt: serverTimestamp(),
+            updatedBy: currentUserEmail,
+          });
+          await logClientActivity({
+            userEmail: currentUserEmail,
+            action: 'updated_client',
+            targetId: client.id,
+            details: `Restored ${FIELD_LABELS[field]} for client "${client.name}"`,
+          });
+          showToast('success', `Restored ${FIELD_LABELS[field]} for ${client.name}.`);
+        }
+      );
+    } catch (err) {
+      console.error('Failed to clear field:', err);
+      showToast('error', `Could not clear ${FIELD_LABELS[field]}.`);
+    }
+  };
+
+  const handleRecalculateLogins = async () => {
+    if (!isSuperAdmin || recalculatingLogins) return;
+    setRecalculatingLogins(true);
+    try {
+      const { totalClients, updatedClients } = await recalculateAllClientLoginCounts();
+      showToast(
+        'success',
+        `Recalculated login counts (${updatedClients} of ${totalClients} clients updated).`
+      );
+    } catch (err) {
+      console.error('Failed to recalculate login counts:', err);
+      showToast('error', 'Unable to recalculate login counts.');
+    } finally {
+      setRecalculatingLogins(false);
+    }
   };
 
   const handleLoadMore = () => {
@@ -225,6 +364,22 @@ export function ClientsPage() {
     }
   };
 
+  const handleTriggerUndo = async () => {
+    if (!toast?.onUndo || undoBusy) return;
+    setUndoBusy(true);
+    try {
+      await toast.onUndo();
+    } catch {
+      showToast('error', 'Unable to undo change.');
+    } finally {
+      setUndoBusy(false);
+    }
+  };
+
+  const activePopoverClient = loginsPopover
+    ? clients.find((c) => c.id === loginsPopover.client.id) || loginsPopover.client
+    : null;
+
   return (
     <div className="space-y-6">
       <div>
@@ -247,26 +402,40 @@ export function ClientsPage() {
         statusFilter={statusFilter}
         onStatusFilterChange={setStatusFilter}
         missingFilter={missingFilter}
-        onMissingFilterChange={setMissingFilter}
-        completenessMap={completenessMap}
-        modulePerms={modulePerms}
+        onMissingFilterChange={handleMissingFilterChange}
+        userKey={currentUserEmail}
+        isSuperAdmin={isSuperAdmin}
         canAdd={canAdd}
         canEdit={canEdit}
         canDelete={canDelete}
+        canViewLogins={canViewLogins}
+        canAddLogins={canAddLogins}
+        recalculatingLogins={recalculatingLogins}
+        onRecalculateLogins={handleRecalculateLogins}
+        onOpenLoginsPopover={(client, anchorRect, openAdd = false) =>
+          setLoginsPopover({ client, anchorRect, openAdd })
+        }
         onAddClick={() => setShowAddModal(true)}
         onViewClick={(c) => navigate(`/clients/${c.id}`)}
-        onEditClick={(c) => setEditingClient(c)}
         onDeleteClick={(c) => setDeletingClient(c)}
-        onQuickAdd={handleQuickAdd}
+        onInlineSave={handleInlineSave}
+        onClearField={handleClearField}
       />
 
-      {/* Quick Add Modal from Completeness Chips */}
-      {quickAddTarget && (
-        <ClientQuickAddModal
-          target={quickAddTarget}
+      {/* Quick View Logins Popover (stays on search page) */}
+      {loginsPopover && activePopoverClient && canViewLogins && (
+        <ClientLoginsPopover
+          key={`${activePopoverClient.id}-${loginsPopover.openAdd ? 'add' : 'view'}`}
+          client={activePopoverClient}
+          anchorRect={loginsPopover.anchorRect}
+          initialOpenAdd={loginsPopover.openAdd}
           currentUserEmail={currentUserEmail}
-          onClose={() => setQuickAddTarget(null)}
-          onSaved={handleQuickAddSaved}
+          canAdd={canAddLogins}
+          canEdit={canEditLogins}
+          canDelete={canDeleteLogins}
+          canSyncClientSummary={canEdit}
+          onClose={() => setLoginsPopover(null)}
+          onSuccess={(msg) => showToast('success', msg)}
           onError={(msg) => showToast('error', msg)}
         />
       )}
@@ -281,18 +450,7 @@ export function ClientsPage() {
         />
       )}
 
-      {/* Edit Client Modal */}
-      {editingClient && canEdit && (
-        <ClientFormModal
-          existingClient={editingClient}
-          currentUserEmail={currentUserEmail}
-          onClose={() => setEditingClient(null)}
-          onSuccess={(msg) => showToast('success', msg)}
-          onError={(msg) => showToast('error', msg)}
-        />
-      )}
-
-      {/* Delete Confirmation Dialog */}
+      {/* Delete Client Confirmation Dialog */}
       {deletingClient && canDelete && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-[1px] p-4"
@@ -334,12 +492,12 @@ export function ClientsPage() {
         </div>
       )}
 
-      {/* Toast Notification */}
+      {/* Toast Notification (with optional 5s Undo button) */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-5 right-5 z-50 max-w-md rounded-lg border px-4 py-3 shadow-lg flex items-start gap-3 ${
+          className={`fixed bottom-5 right-5 z-50 max-w-md rounded-lg border px-4 py-3 shadow-lg flex items-center gap-3 ${
             toast.type === 'success'
               ? 'bg-white border-emerald-200 text-slate-900'
               : 'bg-red-50 border-red-200 text-red-900'
@@ -347,16 +505,27 @@ export function ClientsPage() {
         >
           {toast.type === 'success' ? (
             <CheckCircle2
-              className="h-5 w-5 text-emerald-600 shrink-0 mt-0.5"
+              className="h-5 w-5 text-emerald-600 shrink-0"
               aria-hidden="true"
             />
           ) : (
             <AlertCircle
-              className="h-5 w-5 text-red-600 shrink-0 mt-0.5"
+              className="h-5 w-5 text-red-600 shrink-0"
               aria-hidden="true"
             />
           )}
           <p className="text-sm flex-1">{toast.message}</p>
+          {toast.onUndo && (
+            <button
+              type="button"
+              onClick={handleTriggerUndo}
+              disabled={undoBusy}
+              className="inline-flex items-center gap-1 rounded-md border border-primary/30 bg-primary/5 px-2.5 py-1 text-xs font-semibold text-primary hover:bg-primary/10 disabled:opacity-50 shrink-0 cursor-pointer"
+            >
+              <RotateCcw className="h-3 w-3" aria-hidden="true" />
+              <span>{undoBusy ? 'Undoing...' : 'Undo'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setToast(null)}

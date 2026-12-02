@@ -69,6 +69,8 @@ export interface ClientRecord {
   clientType: string;
   status: ClientStatus;
   notes: string;
+  loginCount?: number;
+  loginDepartments?: string[];
   createdAt?: { toDate?: () => Date } | null;
   createdBy?: string;
   updatedAt?: { toDate?: () => Date } | null;

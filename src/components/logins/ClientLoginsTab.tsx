@@ -2,8 +2,6 @@ import { useEffect, useState } from 'react';
 import { KeyRound, Plus } from 'lucide-react';
 import {
   collection,
-  deleteDoc,
-  doc,
   onSnapshot,
   query,
   where,
@@ -12,7 +10,11 @@ import { useAuth } from '../../context/AuthContext';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { LoginFormModal } from './LoginFormModal';
 import { PortalLoginCard } from './PortalLoginCard';
-import { logPortalLoginActivity, PortalLoginRecord } from './loginTypes';
+import {
+  commitPortalLoginMutation,
+  logPortalLoginActivity,
+  PortalLoginRecord,
+} from './loginTypes';
 
 interface ClientLoginsTabProps {
   clientId: string;
@@ -36,6 +38,7 @@ export function ClientLoginsTab({
   const canAdd = can('portal_logins', 'add');
   const canEdit = can('portal_logins', 'edit');
   const canDelete = can('portal_logins', 'delete');
+  const canSyncClientSummary = can('clients', 'edit');
 
   const [logins, setLogins] = useState<PortalLoginRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -94,7 +97,12 @@ export function ClientLoginsTab({
 
     try {
       try {
-        await deleteDoc(doc(db, 'portalLogins', deletingLogin.id));
+        await commitPortalLoginMutation({
+          mode: 'delete',
+          clientId,
+          loginId: deletingLogin.id,
+          canSyncClientSummary,
+        });
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, docPath);
       }

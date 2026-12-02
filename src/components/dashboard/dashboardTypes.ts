@@ -187,6 +187,12 @@ export function formatDashboardActionLabel(action: string): string {
       return 'Revealed credential';
     case 'copied_password':
       return 'Copied credential';
+    case 'copied_login_id':
+      return 'Copied login ID';
+    case 'opened_autofill':
+      return 'Opened portal autofill';
+    case 'opened_portal_link':
+      return 'Opened portal link';
     case 'added_ledger_entry':
       return 'Added ledger entry';
     case 'updated_ledger_entry':

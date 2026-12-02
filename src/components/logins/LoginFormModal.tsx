@@ -1,14 +1,10 @@
 import React, { useState } from 'react';
 import { Eye, EyeOff, X } from 'lucide-react';
+import { serverTimestamp } from 'firebase/firestore';
+import { useAuth } from '../../context/AuthContext';
+import { handleFirestoreError, OperationType } from '../../lib/firebase';
 import {
-  addDoc,
-  collection,
-  doc,
-  serverTimestamp,
-  updateDoc,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
-import {
+  commitPortalLoginMutation,
   logPortalLoginActivity,
   normalizeSafeUrl,
   PortalLoginRecord,
@@ -38,6 +34,8 @@ export function LoginFormModal({
   onSuccess,
   onError,
 }: LoginFormModalProps) {
+  const { can } = useAuth();
+  const canSyncClientSummary = can('clients', 'edit');
   const isEditMode = Boolean(existingLogin);
 
   const [departmentName, setDepartmentName] = useState(
@@ -100,7 +98,14 @@ export function LoginFormModal({
       if (isEditMode && existingLogin) {
         const docPath = `portalLogins/${existingLogin.id}`;
         try {
-          await updateDoc(doc(db, 'portalLogins', existingLogin.id), payloadBase);
+          await commitPortalLoginMutation({
+            mode: 'edit',
+            clientId,
+            loginId: existingLogin.id,
+            payload: payloadBase,
+            departmentName: cleanDepartment,
+            canSyncClientSummary,
+          });
         } catch (err) {
           handleFirestoreError(err, OperationType.UPDATE, docPath);
         }
@@ -118,12 +123,18 @@ export function LoginFormModal({
       } else {
         let createdId = '';
         try {
-          const docRef = await addDoc(collection(db, 'portalLogins'), {
-            ...payloadBase,
-            createdAt: serverTimestamp(),
-            createdBy: currentUserEmail.toLowerCase(),
+          const result = await commitPortalLoginMutation({
+            mode: 'add',
+            clientId,
+            payload: {
+              ...payloadBase,
+              createdAt: serverTimestamp(),
+              createdBy: currentUserEmail.toLowerCase(),
+            },
+            departmentName: cleanDepartment,
+            canSyncClientSummary,
           });
-          createdId = docRef.id;
+          createdId = result.docId;
         } catch (err) {
           handleFirestoreError(err, OperationType.CREATE, 'portalLogins');
         }

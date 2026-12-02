@@ -243,6 +243,8 @@ export function ClientFormModal({
         try {
           const docRef = await addDoc(collection(db, 'clients'), {
             ...payloadBase,
+            loginCount: 0,
+            loginDepartments: [],
             createdAt: serverTimestamp(),
             createdBy: currentUserEmail.toLowerCase(),
           });

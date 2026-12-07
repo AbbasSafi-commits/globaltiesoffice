@@ -231,6 +231,9 @@
         "clientId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "clientName": { "type": "string", "maxLength": 160 },
         "fileName": { "type": "string", "minLength": 1, "maxLength": 260 },
+        "storageType": { "type": "string", "enum": ["drive", "firestore"] },
+        "driveFileId": { "type": "string", "maxLength": 200 },
+        "chunkCount": { "type": "number" },
         "storagePath": { "type": "string", "minLength": 1, "maxLength": 500 },
         "category": { "type": "string", "minLength": 1, "maxLength": 80 },
         "note": { "type": "string", "maxLength": 500 },
@@ -239,7 +242,7 @@
         "uploadedBy": { "type": "string", "format": "email" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["clientId", "fileName", "storagePath", "category", "fileType", "size", "uploadedBy", "createdAt"]
+      "required": ["clientId", "fileName", "category", "fileType", "size", "uploadedBy", "createdAt"]
     },
     "DocumentChunk": {
       "title": "DocumentChunk",

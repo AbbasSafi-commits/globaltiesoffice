@@ -9,18 +9,19 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { addDoc, collection, deleteDoc, doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { addDoc, collection, serverTimestamp } from 'firebase/firestore';
 import { ClientRecord } from '../clients/clientTypes';
 import { db } from '../../lib/firebase';
 import {
-  blobToBase64,
+  deleteDriveDocumentViaApi,
   DOCUMENT_CATEGORIES,
   extractFirebaseErrorCode,
   formatFileSize,
   getFriendlyDocumentError,
   logDocumentActivity,
+  MAX_DOCUMENT_SIZE_BYTES,
   prepareDocumentBlob,
-  splitBase64IntoChunks,
+  uploadFileToDriveApi,
   validateDocumentFile,
 } from './documentTypes';
 
@@ -48,9 +49,9 @@ interface DocumentUploadModalProps {
 }
 
 /**
- * Multi-file document upload modal enforcing JPG/PNG/PDF and 5 MB limits,
- * compressing images via canvas, splitting base64 into Firestore chunks,
- * and displaying per-file progress bars.
+ * Multi-file document upload modal enforcing JPG/PNG/PDF and 4 MB limits,
+ * compressing images via canvas, uploading to Google Drive via /api/drive-upload
+ * with XHR progress, and saving metadata in Firestore.
  */
 export function DocumentUploadModal({
   clientId: fixedClientId,
@@ -177,49 +178,38 @@ export function DocumentUploadModal({
       error: undefined,
     }));
 
-    let createdDocId = '';
-    const writtenChunkIds: string[] = [];
+    let uploadedDriveFileId = '';
 
     try {
       // 1. Compress/resize images (max 1600px, JPEG 0.8); keep PDFs unmodified
       const prepared = await prepareDocumentBlob(item.file, item.normalizedType);
 
-      // 2. Convert to base64 and split into 700,000-char chunks
-      const base64Data = await blobToBase64(prepared.blob);
-      const chunks = splitBase64IntoChunks(base64Data);
+      if (prepared.size > MAX_DOCUMENT_SIZE_BYTES) {
+        if (item.normalizedType === 'application/pdf') {
+          throw new Error('File too large. Compress the PDF and try again.');
+        }
+        throw new Error(
+          `"${item.file.name}" exceeds the 4 MB maximum file size after compression.`
+        );
+      }
 
+      const cleanFileName = item.file.name.trim();
       const effectiveCategory = item.categoryOverride || finalCategory;
 
-      // 3. Create the Firestore metadata document in collection "documents"
-      const createdRef = await addDoc(collection(db, 'documents'), {
-        clientId: targetClientId,
-        clientName: targetClientName,
-        fileName: item.file.name.trim(),
-        category: effectiveCategory,
-        note: note.trim(),
+      // 2. Upload file bytes to Google Drive via /api/drive-upload with XHR progress
+      const uploadResult = await uploadFileToDriveApi({
+        blob: prepared.blob,
+        fileName: cleanFileName,
         fileType: prepared.fileType,
-        size: prepared.size,
-        chunkCount: chunks.length,
-        uploadedBy: currentUserEmail,
-        createdAt: serverTimestamp(),
+        clientId: targetClientId,
+        onProgress: (pct) => {
+          updateQueuedFile(item.localId, (prev) => ({
+            ...prev,
+            progress: pct,
+          }));
+        },
       });
-      createdDocId = createdRef.id;
-
-      // 4. Write each chunk in order under documents/{docId}/chunks/{index}
-      for (let index = 0; index < chunks.length; index += 1) {
-        const chunkId = String(index);
-        await setDoc(doc(db, 'documents', createdDocId, 'chunks', chunkId), {
-          index,
-          data: chunks[index],
-        });
-        writtenChunkIds.push(chunkId);
-
-        const pct = Math.round(((index + 1) / chunks.length) * 100);
-        updateQueuedFile(item.localId, (prev) => ({
-          ...prev,
-          progress: pct,
-        }));
-      }
+      uploadedDriveFileId = uploadResult.driveFileId;
 
       updateQueuedFile(item.localId, (prev) => ({
         ...prev,
@@ -227,14 +217,43 @@ export function DocumentUploadModal({
         status: 'saving',
       }));
 
-      // 5. Record audit log entry (non-blocking if logging fails)
+      // 3. Save Firestore metadata document (storageType: "drive", driveFileId, no chunks)
+      let createdDocId = '';
+      try {
+        const createdRef = await addDoc(collection(db, 'documents'), {
+          clientId: targetClientId,
+          clientName: targetClientName,
+          fileName: cleanFileName,
+          category: effectiveCategory,
+          note: note.trim(),
+          fileType: prepared.fileType,
+          size: uploadResult.size,
+          storageType: 'drive',
+          driveFileId: uploadedDriveFileId,
+          uploadedBy: currentUserEmail,
+          createdAt: serverTimestamp(),
+        });
+        createdDocId = createdRef.id;
+      } catch (metadataErr) {
+        // Clean up the uploaded Drive file so no orphan file remains in Google Drive
+        if (uploadedDriveFileId) {
+          try {
+            await deleteDriveDocumentViaApi({ driveFileId: uploadedDriveFileId });
+          } catch (cleanupErr) {
+            console.error('Failed to clean up orphan Drive file after metadata error:', cleanupErr);
+          }
+        }
+        throw metadataErr;
+      }
+
+      // 4. Record audit log entry (non-blocking if logging fails)
       try {
         await logDocumentActivity({
           userEmail: currentUserEmail,
           action: 'uploaded_document',
           clientId: targetClientId,
           targetId: createdDocId,
-          details: `Uploaded "${item.file.name.trim()}" (${effectiveCategory}, ${formatFileSize(prepared.size)}) for "${targetClientName}"`,
+          details: `Uploaded "${cleanFileName}" (${effectiveCategory}, ${formatFileSize(uploadResult.size)}) for "${targetClientName}"`,
         });
       } catch {
         // Upload already succeeded; keep document saved
@@ -249,23 +268,7 @@ export function DocumentUploadModal({
       return { ok: true };
     } catch (err) {
       const code = extractFirebaseErrorCode(err);
-      console.error('Document upload failed:', code || 'unknown', err);
-
-      // Roll back any chunks and metadata document already created for this failed file
-      if (createdDocId) {
-        for (const chunkId of writtenChunkIds) {
-          try {
-            await deleteDoc(doc(db, 'documents', createdDocId, 'chunks', chunkId));
-          } catch (cleanupErr) {
-            console.error('Failed to clean up chunk during rollback:', chunkId, cleanupErr);
-          }
-        }
-        try {
-          await deleteDoc(doc(db, 'documents', createdDocId));
-        } catch (cleanupErr) {
-          console.error('Failed to clean up metadata document during rollback:', createdDocId, cleanupErr);
-        }
-      }
+      console.error('Document upload failed:', code || 'api', err);
 
       const friendly = getFriendlyDocumentError(err, `upload "${item.file.name}"`);
       updateQueuedFile(item.localId, (prev) => ({
@@ -365,7 +368,7 @@ export function DocumentUploadModal({
             <p className="text-xs text-slate-500 mt-0.5">
               {resolvedClient
                 ? `Uploading files for ${resolvedClient.name}`
-                : 'JPG, PNG, or PDF files up to 5 MB each'}
+                : 'JPG, PNG, or PDF files up to 4 MB each'}
             </p>
           </div>
 
@@ -640,7 +643,7 @@ export function DocumentUploadModal({
                 </button>
               </p>
               <p className="mt-1 text-xs text-slate-500">
-                Supports multiple JPG, PNG, and PDF files · Max 5 MB per file
+                Supports multiple JPG, PNG, and PDF files · Max 4 MB per file
               </p>
             </div>
 

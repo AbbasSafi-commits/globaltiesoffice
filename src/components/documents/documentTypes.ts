@@ -8,7 +8,7 @@ import {
   query,
   serverTimestamp,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../../lib/firebase';
 
 export const DOCUMENT_CATEGORIES = [
   'CNIC - Front',
@@ -23,12 +23,17 @@ export const DOCUMENT_CATEGORIES = [
 ] as const;
 
 /**
- * Max allowed file size per uploaded document (5 MB).
+ * Max allowed file size per uploaded document (4 MB).
  */
-export const MAX_DOCUMENT_SIZE_BYTES = 5 * 1024 * 1024;
+export const MAX_DOCUMENT_SIZE_BYTES = 4 * 1024 * 1024;
 
 /**
- * Max base64 characters per chunk stored in Firestore subcollection `documents/{docId}/chunks/{index}`.
+ * Max raw image file size accepted prior to browser canvas compression (25 MB).
+ */
+const MAX_RAW_IMAGE_SIZE_BYTES = 25 * 1024 * 1024;
+
+/**
+ * Max base64 characters per chunk for legacy Firestore subcollection documents.
  */
 export const CHUNK_SIZE_CHARS = 700_000;
 
@@ -47,6 +52,8 @@ export interface DocumentRecord {
   note?: string;
   fileType: string;
   size: number;
+  storageType?: 'drive' | 'firestore';
+  driveFileId?: string;
   chunkCount?: number;
   uploadedBy: string;
   createdAt?: { toDate?: () => Date } | null;
@@ -59,7 +66,9 @@ export type DocumentActivityAction =
   | 'deleted_document';
 
 /**
- * Normalizes and validates allowed document file types (JPG, PNG, PDF) and 5 MB max size.
+ * Normalizes and validates allowed document file types (JPG, PNG, PDF) and 4 MB limit.
+ * Images larger than 4 MB are allowed into the queue for canvas compression first,
+ * then re-checked against 4 MB after compression.
  */
 export function validateDocumentFile(file: File): {
   valid: boolean;
@@ -99,11 +108,19 @@ export function validateDocumentFile(file: File): {
     };
   }
 
-  if (file.size > MAX_DOCUMENT_SIZE_BYTES) {
+  if (normalizedType === 'application/pdf' && file.size > MAX_DOCUMENT_SIZE_BYTES) {
     return {
       valid: false,
       normalizedType,
-      error: `"${file.name}" exceeds the 5 MB maximum file size.`,
+      error: 'File too large. Compress the PDF and try again.',
+    };
+  }
+
+  if (file.size > MAX_RAW_IMAGE_SIZE_BYTES) {
+    return {
+      valid: false,
+      normalizedType,
+      error: `"${file.name}" is too large to process in the browser.`,
     };
   }
 
@@ -274,6 +291,165 @@ export async function deleteDocumentWithChunks(docId: string): Promise<void> {
   await deleteDoc(doc(db, 'documents', docId));
 }
 
+async function getCurrentFirebaseIdToken(): Promise<string> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('You must be signed in to access documents.');
+  }
+  return currentUser.getIdToken();
+}
+
+function extractApiErrorMessage(rawText: string, fallback: string): string {
+  if (!rawText) return fallback;
+  try {
+    const parsed = JSON.parse(rawText) as { error?: unknown };
+    if (typeof parsed?.error === 'string' && parsed.error.trim()) {
+      return parsed.error.trim();
+    }
+  } catch {
+    // Non-JSON response body
+  }
+  return fallback;
+}
+
+/**
+ * Uploads a prepared Blob directly to /api/drive-upload using XMLHttpRequest
+ * so per-file upload progress updates smoothly in the modal.
+ */
+export async function uploadFileToDriveApi(params: {
+  blob: Blob;
+  fileName: string;
+  fileType: string;
+  clientId: string;
+  onProgress?: (percent: number) => void;
+}): Promise<{ driveFileId: string; size: number }> {
+  const token = await getCurrentFirebaseIdToken();
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/drive-upload', true);
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.setRequestHeader('Content-Type', params.fileType || 'application/octet-stream');
+    xhr.setRequestHeader('x-file-name', encodeURIComponent(params.fileName));
+    xhr.setRequestHeader('x-file-type', params.fileType);
+    xhr.setRequestHeader('x-client-id', params.clientId);
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        const pct = Math.min(99, Math.max(1, Math.round((event.loaded / event.total) * 100)));
+        params.onProgress?.(pct);
+      }
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          const data = JSON.parse(xhr.responseText || '{}') as {
+            driveFileId?: string;
+            size?: number;
+          };
+          if (!data.driveFileId) {
+            reject(new Error('Storage service did not return a Drive file ID.'));
+            return;
+          }
+          params.onProgress?.(100);
+          resolve({
+            driveFileId: data.driveFileId,
+            size: typeof data.size === 'number' && data.size > 0 ? data.size : params.blob.size,
+          });
+        } catch {
+          reject(new Error('Invalid response received from upload server.'));
+        }
+        return;
+      }
+
+      const fallback = `Upload failed (HTTP ${xhr.status}).`;
+      reject(new Error(extractApiErrorMessage(xhr.responseText, fallback)));
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('Network error while uploading file. Please try again.'));
+    };
+
+    xhr.onabort = () => {
+      reject(new Error('File upload was cancelled.'));
+    };
+
+    xhr.send(params.blob);
+  });
+}
+
+/**
+ * Downloads a Google Drive-backed document through /api/drive-download with the user's ID token.
+ */
+export async function downloadDriveFileAsBlob(docId: string): Promise<Blob> {
+  const token = await getCurrentFirebaseIdToken();
+  const res = await fetch(`/api/drive-download?docId=${encodeURIComponent(docId)}`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+
+  if (!res.ok) {
+    const rawText = await res.text().catch(() => '');
+    throw new Error(
+      extractApiErrorMessage(rawText, `Unable to load document (HTTP ${res.status}).`)
+    );
+  }
+
+  return res.blob();
+}
+
+/**
+ * Fetches a document Blob from either Google Drive (/api/drive-download)
+ * or legacy Firestore chunks based on `storageType`.
+ */
+export async function fetchDocumentBlob(item: DocumentRecord): Promise<Blob> {
+  if (item.storageType === 'drive') {
+    return downloadDriveFileAsBlob(item.id);
+  }
+  return readDocumentChunksToBlob(item.id, item.fileType);
+}
+
+/**
+ * Calls /api/drive-delete to remove a Drive file and its Firestore document/chunks,
+ * or cleans up an orphan Drive file when metadata creation fails.
+ */
+export async function deleteDriveDocumentViaApi(params: {
+  docId?: string;
+  driveFileId?: string;
+}): Promise<void> {
+  const token = await getCurrentFirebaseIdToken();
+  const res = await fetch('/api/drive-delete', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(params),
+  });
+
+  if (!res.ok) {
+    const rawText = await res.text().catch(() => '');
+    throw new Error(
+      extractApiErrorMessage(rawText, `Unable to delete document (HTTP ${res.status}).`)
+    );
+  }
+}
+
+/**
+ * Deletes a document record cleanly using Google Drive API for Drive-backed documents
+ * or legacy Firestore chunk deletion for older records.
+ */
+export async function deleteDocumentRecord(item: DocumentRecord): Promise<void> {
+  if (item.storageType === 'drive') {
+    await deleteDriveDocumentViaApi({ docId: item.id });
+    return;
+  }
+  await deleteDocumentWithChunks(item.id);
+}
+
 /**
  * Formats byte count into readable B / KB / MB units.
  */
@@ -399,6 +575,10 @@ export function getFriendlyDocumentError(err: unknown, context: string): string 
     message.toLowerCase().includes('network')
   ) {
     return `Network error${codeSuffix} while trying to ${context}. Please try again.`;
+  }
+
+  if (!code && message) {
+    return message;
   }
 
   return `Could not ${context}${codeSuffix}. ${message || 'Please try again.'}`;

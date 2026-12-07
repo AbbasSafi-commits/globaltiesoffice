@@ -16,9 +16,10 @@ import {
 import { ClientRecord } from '../clients/clientTypes';
 import { DocumentPreviewModal } from './DocumentPreviewModal';
 import {
-  deleteDocumentWithChunks,
+  deleteDocumentRecord,
   DOCUMENT_CATEGORIES,
   DocumentRecord,
+  fetchDocumentBlob,
   formatDocumentDate,
   formatFileSize,
   formatSmartFileName,
@@ -27,7 +28,6 @@ import {
   isImageDocument,
   logDocumentActivity,
   openDocumentObjectUrlInNewTab,
-  readDocumentChunksToBlob,
   triggerBrowserObjectUrlDownload,
 } from './documentTypes';
 
@@ -46,7 +46,7 @@ interface DocumentListSectionProps {
 
 /**
  * Reusable document archive list (Table & Grid views) with search, category filter,
- * on-demand View / Download from Firestore chunks, Delete confirmation, and activity logging.
+ * on-demand View / Download from Drive or legacy Firestore chunks, Delete confirmation, and activity logging.
  */
 export function DocumentListSection({
   documents,
@@ -138,7 +138,7 @@ export function DocumentListSection({
   const handleView = async (item: DocumentRecord) => {
     setBusyAction({ id: item.id, type: 'view', fileName: item.fileName });
     try {
-      const blob = await readDocumentChunksToBlob(item.id, item.fileType);
+      const blob = await fetchDocumentBlob(item);
       const objectUrl = URL.createObjectURL(blob);
       const clientLabel = resolveClientName(item);
 
@@ -171,7 +171,7 @@ export function DocumentListSection({
   const handleDownload = async (item: DocumentRecord) => {
     setBusyAction({ id: item.id, type: 'download', fileName: item.fileName });
     try {
-      const blob = await readDocumentChunksToBlob(item.id, item.fileType);
+      const blob = await fetchDocumentBlob(item);
       const objectUrl = URL.createObjectURL(blob);
       const clientLabel = resolveClientName(item);
 
@@ -203,8 +203,8 @@ export function DocumentListSection({
     const clientLabel = resolveClientName(deletingDoc);
 
     try {
-      // 1. Delete all chunk documents in subcollection first, then delete metadata document
-      await deleteDocumentWithChunks(deletingDoc.id);
+      // 1. Delete via /api/drive-delete for Drive files, or remove legacy Firestore chunks + metadata
+      await deleteDocumentRecord(deletingDoc);
 
       // 2. Log deletion in activityLog
       try {
@@ -318,7 +318,7 @@ export function DocumentListSection({
           >
             <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
             <span>
-              Loading document chunks for &ldquo;{busyAction.fileName}&rdquo;...
+              Loading &ldquo;{busyAction.fileName}&rdquo;...
             </span>
           </div>
         )}
@@ -679,7 +679,7 @@ export function DocumentListSection({
                   {deletingDoc.fileName}
                 </span>{' '}
                 ({deletingDoc.category})? This will permanently remove the document and
-                all of its stored data from Firestore.
+                all of its stored data.
               </p>
             </div>
             <div className="px-6 py-4 bg-slate-50/80 border-t border-slate-200 flex items-center justify-end gap-3">

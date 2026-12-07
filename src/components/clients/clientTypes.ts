@@ -71,6 +71,7 @@ export interface ClientRecord {
   notes: string;
   loginCount?: number;
   loginDepartments?: string[];
+  importBatchId?: string;
   createdAt?: { toDate?: () => Date } | null;
   createdBy?: string;
   updatedAt?: { toDate?: () => Date } | null;
@@ -189,6 +190,8 @@ export async function logClientActivity(params: {
     | 'added_client'
     | 'updated_client'
     | 'deleted_client'
+    | 'imported_clients'
+    | 'undid_client_import'
     | 'added_business_details'
     | 'updated_business_details'
     | 'added_case'

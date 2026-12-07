@@ -3,6 +3,7 @@ import {
   Check,
   Columns3,
   Eye,
+  FileSpreadsheet,
   Pencil,
   Plus,
   RefreshCw,
@@ -27,7 +28,13 @@ export type InlineEditableField =
   | 'fatherName'
   | 'clientType'
   | 'mobile'
+  | 'email'
   | 'cnic'
+  | 'passportNumber'
+  | 'ntn'
+  | 'incNo'
+  | 'taxYear'
+  | 'address'
   | 'status';
 
 export type ClientColumnKey = InlineEditableField | 'logins' | 'addedDate';
@@ -37,21 +44,38 @@ export type MissingFilterValue = 'all' | 'logins';
 interface ClientColumnDef {
   key: ClientColumnKey;
   label: string;
+  minWidth: number;
 }
 
 const ALL_CLIENT_COLUMNS: ClientColumnDef[] = [
-  { key: 'name', label: 'Name' },
-  { key: 'fatherName', label: 'Father Name' },
-  { key: 'clientType', label: 'Client Type' },
-  { key: 'mobile', label: 'Mobile' },
-  { key: 'cnic', label: 'CNIC' },
-  { key: 'status', label: 'Status' },
-  { key: 'logins', label: 'Logins' },
-  { key: 'addedDate', label: 'Added Date' },
+  { key: 'name', label: 'Name', minWidth: 210 },
+  { key: 'fatherName', label: 'Father Name', minWidth: 155 },
+  { key: 'clientType', label: 'Client Type', minWidth: 150 },
+  { key: 'mobile', label: 'Mobile', minWidth: 135 },
+  { key: 'email', label: 'Email', minWidth: 210 },
+  { key: 'cnic', label: 'CNIC', minWidth: 150 },
+  { key: 'passportNumber', label: 'Passport No', minWidth: 145 },
+  { key: 'ntn', label: 'NTN', minWidth: 130 },
+  { key: 'incNo', label: 'INC No', minWidth: 130 },
+  { key: 'taxYear', label: 'Tax Year', minWidth: 105 },
+  { key: 'address', label: 'Address', minWidth: 250 },
+  { key: 'status', label: 'Status', minWidth: 120 },
+  { key: 'logins', label: 'Logins', minWidth: 185 },
+  { key: 'addedDate', label: 'Added Date', minWidth: 125 },
+];
+
+// Hidden by default to keep the initial table compact; toggleable via the Columns dropdown
+const DEFAULT_HIDDEN_COLUMNS: ClientColumnKey[] = [
+  'email',
+  'passportNumber',
+  'ntn',
+  'incNo',
+  'taxYear',
+  'address',
 ];
 
 const VALID_COLUMN_KEYS = new Set<ClientColumnKey>(ALL_CLIENT_COLUMNS.map((c) => c.key));
-const STORAGE_KEY_PREFIX = 'gt_clients_hidden_columns:';
+const STORAGE_KEY_PREFIX = 'gt_clients_hidden_columns_v2:';
 
 function buildStorageKey(userKey?: string): string {
   const normalized = (userKey || 'default').trim().toLowerCase() || 'default';
@@ -60,15 +84,21 @@ function buildStorageKey(userKey?: string): string {
 
 /**
  * Loads persisted hidden column keys for the current user from localStorage.
- * Safely guards against storage access errors, malformed JSON, or hiding all columns.
+ * Falls back to DEFAULT_HIDDEN_COLUMNS when no preference has been saved yet.
  */
 function loadHiddenColumns(storageKey: string): ClientColumnKey[] {
   try {
-    if (typeof window === 'undefined' || !window.localStorage) return [];
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return [...DEFAULT_HIDDEN_COLUMNS];
+    }
     const raw = window.localStorage.getItem(storageKey);
-    if (!raw) return [];
+    if (raw === null) {
+      return [...DEFAULT_HIDDEN_COLUMNS];
+    }
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) {
+      return [...DEFAULT_HIDDEN_COLUMNS];
+    }
 
     const deduped: ClientColumnKey[] = [];
     for (const item of parsed) {
@@ -83,25 +113,22 @@ function loadHiddenColumns(storageKey: string): ClientColumnKey[] {
 
     // Never allow all columns to be hidden at once
     if (deduped.length >= ALL_CLIENT_COLUMNS.length) {
-      return [];
+      return [...DEFAULT_HIDDEN_COLUMNS];
     }
     return deduped;
   } catch {
-    return [];
+    return [...DEFAULT_HIDDEN_COLUMNS];
   }
 }
 
 /**
  * Saves the current user's hidden columns preference to localStorage.
+ * Always writes JSON (including []) so "Show all" persists across refreshes.
  */
 function saveHiddenColumns(storageKey: string, hiddenCols: ClientColumnKey[]): void {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
-    if (hiddenCols.length === 0) {
-      window.localStorage.removeItem(storageKey);
-    } else {
-      window.localStorage.setItem(storageKey, JSON.stringify(hiddenCols));
-    }
+    window.localStorage.setItem(storageKey, JSON.stringify(hiddenCols));
   } catch {
     // Ignore browser storage quota or privacy mode errors
   }
@@ -136,6 +163,7 @@ interface ClientTableProps {
     openAdd?: boolean
   ) => void;
   onAddClick: () => void;
+  onImportClick: () => void;
   onViewClick: (client: ClientRecord) => void;
   onDeleteClick: (client: ClientRecord) => void;
   onInlineSave: (
@@ -165,12 +193,15 @@ function getStatusBadgeClass(status?: string): string {
 }
 
 /**
- * Searchable, filterable Clients directory table with single-line fixed-height rows:
+ * Searchable, filterable Clients directory table with fixed 56px rows:
+ * - Sticky first column (Name) and sticky Actions column during horizontal scroll
+ * - Email, Passport No, NTN, INC No, Tax Year, and Address columns (hidden by default)
  * - Permission-gated Logins column after Status showing department pills + count badge or "No logins +"
- * - Header ✕ buttons to temporarily hide columns per-browser (persisted per user in localStorage)
+ * - Header ✕ buttons to hide columns per-browser (persisted per user in localStorage)
  * - "Columns" dropdown next to filters to toggle columns, reset to default, or recalculate login counts (super admin)
  * - "Missing: Logins" filter backed by paginated Firestore query (loginCount == 0)
  * - Click-to-edit inline cells and per-cell clear (✕) button with 5s Undo toast
+ * - Search evaluates all client fields even when columns are hidden
  */
 export function ClientTable({
   clients,
@@ -197,6 +228,7 @@ export function ClientTable({
   onRecalculateLogins,
   onOpenLoginsPopover,
   onAddClick,
+  onImportClick,
   onViewClick,
   onDeleteClick,
   onInlineSave,
@@ -291,6 +323,11 @@ export function ClientTable({
     [availableColumns, hiddenSet]
   );
 
+  const isDefaultColumns = useMemo(() => {
+    if (activeHiddenColumns.length !== DEFAULT_HIDDEN_COLUMNS.length) return false;
+    return DEFAULT_HIDDEN_COLUMNS.every((key) => hiddenSet.has(key));
+  }, [activeHiddenColumns.length, hiddenSet]);
+
   // At least one data column must always remain visible
   const canHideColumn = visibleColumns.length > 1;
 
@@ -316,8 +353,12 @@ export function ClientTable({
     handleHideColumn(colKey);
   };
 
-  const handleResetColumns = () => {
+  const handleShowAllColumns = () => {
     updateHiddenColumns([]);
+  };
+
+  const handleResetToDefaultColumns = () => {
+    updateHiddenColumns([...DEFAULT_HIDDEN_COLUMNS]);
   };
 
   const availableTypes = Array.from(
@@ -329,7 +370,7 @@ export function ClientTable({
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
-  // Search and filters always evaluate all client fields regardless of hidden columns
+  // Search and filters always evaluate all searchable client fields regardless of hidden columns
   const filteredClients = clients.filter((client) => {
     if (typeFilter !== 'all' && client.clientType !== typeFilter) {
       return false;
@@ -343,9 +384,13 @@ export function ClientTable({
       client.nameLower || client.name,
       client.fatherName,
       client.mobile,
+      client.email,
       client.cnic,
+      client.passportNumber,
       client.ntn,
       client.incNo,
+      client.taxYear,
+      client.address,
     ];
     return haystacks.some((field) => (field || '').toLowerCase().includes(normalizedQuery));
   });
@@ -393,7 +438,12 @@ export function ClientTable({
     committingRef.current = true;
 
     const previousValue = ((client[field] || '') as string).trim();
-    const nextValue = nextRawValue.trim();
+    let nextValue = nextRawValue.trim();
+    if (field === 'email') {
+      nextValue = nextValue.toLowerCase();
+    } else if (field === 'passportNumber') {
+      nextValue = nextValue.toUpperCase();
+    }
 
     setEditingCell(null);
     setCustomTypeMode(false);
@@ -473,11 +523,99 @@ export function ClientTable({
     );
   };
 
-  const renderDataCell = (client: ClientRecord, colKey: ClientColumnKey) => {
+  /**
+   * Reusable inline text cell for standard text/mono client fields (Father Name, Mobile,
+   * Email, Passport No, NTN, INC No, Tax Year, Address).
+   */
+  const renderInlineTextCell = (
+    client: ClientRecord,
+    options: {
+      field: Exclude<InlineEditableField, 'name' | 'clientType' | 'status' | 'cnic'>;
+      label: string;
+      placeholder: string;
+      maxLength: number;
+      inputType?: 'text' | 'tel' | 'email';
+      mono?: boolean;
+      uppercase?: boolean;
+      stickyClass: string;
+    }
+  ) => {
+    const {
+      field,
+      label,
+      placeholder,
+      maxLength,
+      inputType = 'text',
+      mono = false,
+      uppercase = false,
+      stickyClass,
+    } = options;
+    const rawValue = (client[field] || '') as string;
+
+    return (
+      <td key={field} className={`px-4 py-1.5 align-middle ${stickyClass}`}>
+        <div className="group/cell flex items-center justify-between gap-1 min-w-0 h-8">
+          {isEditing(client.id, field) ? (
+            <input
+              type={inputType}
+              value={draftValue}
+              onChange={(e) =>
+                setDraftValue(uppercase ? e.target.value.toUpperCase() : e.target.value)
+              }
+              onBlur={() => handleInputBlur(client, field)}
+              onKeyDown={(e) => handleInputKeyDown(e, client, field)}
+              maxLength={maxLength}
+              autoFocus
+              placeholder={placeholder}
+              aria-label={`Edit ${label}`}
+              className={`w-full h-7 rounded px-2 text-slate-900 bg-white ring-2 ring-primary/40 focus:outline-none ${
+                mono ? 'font-mono text-xs tabular-nums' : 'text-sm'
+              } ${uppercase ? 'uppercase' : ''}`}
+            />
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => canEdit && startEdit(client, field)}
+                disabled={!canEdit}
+                title={rawValue || (canEdit ? 'Click to add' : '')}
+                className={`min-w-0 flex-1 text-left truncate ${
+                  canEdit ? 'cursor-text hover:text-primary' : 'cursor-default'
+                } ${
+                  rawValue
+                    ? mono
+                      ? `font-mono text-xs tabular-nums text-slate-700 ${uppercase ? 'uppercase' : ''}`
+                      : 'text-slate-600'
+                    : canEdit
+                      ? 'text-slate-400 italic text-xs'
+                      : 'text-slate-400'
+                }`}
+              >
+                {rawValue || (canEdit ? 'Add...' : '—')}
+              </button>
+              {renderSavedBadge(`${client.id}:${field}`)}
+              {renderClearButton(client, field, label)}
+            </>
+          )}
+        </div>
+      </td>
+    );
+  };
+
+  const renderDataCell = (
+    client: ClientRecord,
+    colKey: ClientColumnKey,
+    isStickyLeft: boolean
+  ) => {
+    // Opaque backgrounds prevent scrolled cells from bleeding through the pinned first column
+    const stickyLeftClass = isStickyLeft
+      ? 'sticky left-0 z-10 bg-white group-hover/row:bg-slate-50 shadow-[inset_-1px_0_0_#E2E8F0]'
+      : '';
+
     switch (colKey) {
       case 'name':
         return (
-          <td key={colKey} className="px-4 py-1.5 align-middle">
+          <td key={colKey} className={`px-4 py-1.5 align-middle ${stickyLeftClass}`}>
             <div className="group/cell flex items-center gap-1.5 min-w-0 h-8">
               {isEditing(client.id, 'name') ? (
                 <input
@@ -531,52 +669,17 @@ export function ClientTable({
         );
 
       case 'fatherName':
-        return (
-          <td key={colKey} className="px-4 py-1.5 align-middle">
-            <div className="group/cell flex items-center justify-between gap-1 min-w-0 h-8">
-              {isEditing(client.id, 'fatherName') ? (
-                <input
-                  type="text"
-                  value={draftValue}
-                  onChange={(e) => setDraftValue(e.target.value)}
-                  onBlur={() => handleInputBlur(client, 'fatherName')}
-                  onKeyDown={(e) => handleInputKeyDown(e, client, 'fatherName')}
-                  maxLength={120}
-                  autoFocus
-                  placeholder="Father name..."
-                  aria-label="Edit father name"
-                  className="w-full h-7 rounded px-2 text-sm text-slate-800 bg-white ring-2 ring-primary/40 focus:outline-none"
-                />
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => canEdit && startEdit(client, 'fatherName')}
-                    disabled={!canEdit}
-                    title={client.fatherName || (canEdit ? 'Click to add' : '')}
-                    className={`min-w-0 flex-1 text-left truncate ${
-                      canEdit ? 'cursor-text hover:text-primary' : 'cursor-default'
-                    } ${
-                      client.fatherName
-                        ? 'text-slate-600'
-                        : canEdit
-                          ? 'text-slate-400 italic text-xs'
-                          : 'text-slate-400'
-                    }`}
-                  >
-                    {client.fatherName || (canEdit ? 'Add...' : '—')}
-                  </button>
-                  {renderSavedBadge(`${client.id}:fatherName`)}
-                  {renderClearButton(client, 'fatherName', 'Father Name')}
-                </>
-              )}
-            </div>
-          </td>
-        );
+        return renderInlineTextCell(client, {
+          field: 'fatherName',
+          label: 'Father Name',
+          placeholder: 'Father name...',
+          maxLength: 120,
+          stickyClass: stickyLeftClass,
+        });
 
       case 'clientType':
         return (
-          <td key={colKey} className="px-4 py-1.5 align-middle">
+          <td key={colKey} className={`px-4 py-1.5 align-middle ${stickyLeftClass}`}>
             <div className="group/cell flex items-center justify-between gap-1 min-w-0 h-8">
               {isEditing(client.id, 'clientType') ? (
                 customTypeMode ? (
@@ -660,52 +763,29 @@ export function ClientTable({
         );
 
       case 'mobile':
-        return (
-          <td key={colKey} className="px-4 py-1.5 align-middle">
-            <div className="group/cell flex items-center justify-between gap-1 min-w-0 h-8">
-              {isEditing(client.id, 'mobile') ? (
-                <input
-                  type="tel"
-                  value={draftValue}
-                  onChange={(e) => setDraftValue(e.target.value)}
-                  onBlur={() => handleInputBlur(client, 'mobile')}
-                  onKeyDown={(e) => handleInputKeyDown(e, client, 'mobile')}
-                  maxLength={30}
-                  autoFocus
-                  placeholder="0300-1234567"
-                  aria-label="Edit mobile number"
-                  className="w-full h-7 rounded px-2 font-mono text-xs text-slate-900 bg-white ring-2 ring-primary/40 focus:outline-none"
-                />
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => canEdit && startEdit(client, 'mobile')}
-                    disabled={!canEdit}
-                    title={client.mobile || (canEdit ? 'Click to add' : '')}
-                    className={`min-w-0 flex-1 text-left truncate ${
-                      canEdit ? 'cursor-text hover:text-primary' : 'cursor-default'
-                    } ${
-                      client.mobile
-                        ? 'font-mono text-xs tabular-nums text-slate-700'
-                        : canEdit
-                          ? 'text-slate-400 italic text-xs'
-                          : 'text-slate-400'
-                    }`}
-                  >
-                    {client.mobile || (canEdit ? 'Add...' : '—')}
-                  </button>
-                  {renderSavedBadge(`${client.id}:mobile`)}
-                  {renderClearButton(client, 'mobile', 'Mobile')}
-                </>
-              )}
-            </div>
-          </td>
-        );
+        return renderInlineTextCell(client, {
+          field: 'mobile',
+          label: 'Mobile',
+          placeholder: '0300-1234567',
+          maxLength: 30,
+          inputType: 'tel',
+          mono: true,
+          stickyClass: stickyLeftClass,
+        });
+
+      case 'email':
+        return renderInlineTextCell(client, {
+          field: 'email',
+          label: 'Email',
+          placeholder: 'client@example.com',
+          maxLength: 254,
+          inputType: 'email',
+          stickyClass: stickyLeftClass,
+        });
 
       case 'cnic':
         return (
-          <td key={colKey} className="px-4 py-1.5 align-middle">
+          <td key={colKey} className={`px-4 py-1.5 align-middle ${stickyLeftClass}`}>
             <div className="group/cell flex items-center justify-between gap-1 min-w-0 h-8">
               {isEditing(client.id, 'cnic') ? (
                 <input
@@ -747,9 +827,59 @@ export function ClientTable({
           </td>
         );
 
+      case 'passportNumber':
+        return renderInlineTextCell(client, {
+          field: 'passportNumber',
+          label: 'Passport No',
+          placeholder: 'AB1234567',
+          maxLength: 40,
+          mono: true,
+          uppercase: true,
+          stickyClass: stickyLeftClass,
+        });
+
+      case 'ntn':
+        return renderInlineTextCell(client, {
+          field: 'ntn',
+          label: 'NTN',
+          placeholder: 'NTN...',
+          maxLength: 40,
+          mono: true,
+          stickyClass: stickyLeftClass,
+        });
+
+      case 'incNo':
+        return renderInlineTextCell(client, {
+          field: 'incNo',
+          label: 'INC No',
+          placeholder: 'INC No...',
+          maxLength: 60,
+          mono: true,
+          stickyClass: stickyLeftClass,
+        });
+
+      case 'taxYear':
+        return renderInlineTextCell(client, {
+          field: 'taxYear',
+          label: 'Tax Year',
+          placeholder: '2025-26',
+          maxLength: 30,
+          mono: true,
+          stickyClass: stickyLeftClass,
+        });
+
+      case 'address':
+        return renderInlineTextCell(client, {
+          field: 'address',
+          label: 'Address',
+          placeholder: 'Street, city...',
+          maxLength: 500,
+          stickyClass: stickyLeftClass,
+        });
+
       case 'status':
         return (
-          <td key={colKey} className="px-4 py-1.5 align-middle">
+          <td key={colKey} className={`px-4 py-1.5 align-middle ${stickyLeftClass}`}>
             <div className="group/cell flex items-center justify-between gap-1 min-w-0 h-8">
               {isEditing(client.id, 'status') ? (
                 <select
@@ -821,7 +951,7 @@ export function ClientTable({
         const remainingDepts = Math.max(0, departments.length - 2);
 
         return (
-          <td key={colKey} className="px-4 py-1.5 align-middle">
+          <td key={colKey} className={`px-4 py-1.5 align-middle ${stickyLeftClass}`}>
             {loginCount > 0 ? (
               <button
                 type="button"
@@ -871,21 +1001,25 @@ export function ClientTable({
         );
       }
 
-      case 'addedDate':
+      case 'addedDate': {
+        const formattedDate = formatClientDate(client.createdAt);
         return (
           <td
             key={colKey}
-            className="px-4 py-1.5 align-middle text-xs font-mono tabular-nums text-slate-500 whitespace-nowrap truncate"
+            title={formattedDate}
+            className={`px-4 py-1.5 align-middle text-xs font-mono tabular-nums text-slate-500 whitespace-nowrap truncate ${stickyLeftClass}`}
           >
-            {formatClientDate(client.createdAt)}
+            {formattedDate}
           </td>
         );
+      }
     }
   };
 
-  // Fixed width for Actions column; CSS table-layout: fixed distributes remaining width evenly across visible data columns
+  // Fixed width for Actions column; visible columns keep per-column min-widths and stretch proportionally
   const actionsColWidth = canDelete ? 168 : 96;
-  const tableMinWidth = Math.max(420, actionsColWidth + visibleColumns.length * 155);
+  const dataMinWidthSum = visibleColumns.reduce((sum, col) => sum + col.minWidth, 0);
+  const tableMinWidth = actionsColWidth + dataMinWidthSum;
 
   return (
     <div className="bg-white border border-slate-200 rounded-xl shadow-xs">
@@ -901,7 +1035,7 @@ export function ClientTable({
               type="text"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Search name, father name, mobile, CNIC, or NTN..."
+              placeholder="Search name, father name, mobile, email, CNIC, passport, NTN, INC..."
               aria-label="Search clients"
               className="w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20"
             />
@@ -967,7 +1101,7 @@ export function ClientTable({
                 <div
                   role="menu"
                   aria-label="Toggle table columns"
-                  className="absolute left-0 sm:right-0 sm:left-auto mt-1.5 w-60 rounded-xl border border-slate-200 bg-white shadow-lg z-30 py-1.5"
+                  className="absolute left-0 sm:right-0 sm:left-auto mt-1.5 w-60 rounded-xl border border-slate-200 bg-white shadow-lg z-40 py-1.5"
                 >
                   <div className="px-3 py-1.5 border-b border-slate-100 flex items-center justify-between">
                     <span className="text-xs font-semibold text-slate-700">
@@ -978,7 +1112,7 @@ export function ClientTable({
                     </span>
                   </div>
 
-                  <div className="py-1 max-h-64 overflow-y-auto">
+                  <div className="py-1 max-h-72 overflow-y-auto">
                     {availableColumns.map((col) => {
                       const isVisible = !hiddenSet.has(col.key);
                       const isLastVisible = isVisible && !canHideColumn;
@@ -1007,8 +1141,8 @@ export function ClientTable({
                   <div className="px-2 pt-1.5 pb-0.5 border-t border-slate-100 space-y-1">
                     <button
                       type="button"
-                      onClick={handleResetColumns}
-                      disabled={activeHiddenColumns.length === 0}
+                      onClick={handleResetToDefaultColumns}
+                      disabled={isDefaultColumns}
                       className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-primary hover:bg-slate-50 disabled:text-slate-400 disabled:hover:bg-transparent disabled:cursor-default transition-colors cursor-pointer"
                     >
                       <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1049,7 +1183,7 @@ export function ClientTable({
                 <span aria-hidden="true">-</span>
                 <button
                   type="button"
-                  onClick={handleResetColumns}
+                  onClick={handleShowAllColumns}
                   className="font-medium text-primary hover:text-primary-hover hover:underline cursor-pointer"
                 >
                   Show all
@@ -1060,14 +1194,24 @@ export function ClientTable({
         </div>
 
         {canAdd && (
-          <button
-            type="button"
-            onClick={onAddClick}
-            className="inline-flex items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white hover:bg-primary-hover transition-colors whitespace-nowrap shrink-0 shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary cursor-pointer"
-          >
-            <Plus className="h-4 w-4" aria-hidden="true" />
-            <span>Add Client</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onImportClick}
+              className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-primary hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-secondary cursor-pointer"
+            >
+              <FileSpreadsheet className="h-4 w-4" aria-hidden="true" />
+              <span>Import Excel</span>
+            </button>
+            <button
+              type="button"
+              onClick={onAddClick}
+              className="inline-flex items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-white hover:bg-primary-hover transition-colors whitespace-nowrap shrink-0 shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary cursor-pointer"
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>Add Client</span>
+            </button>
+          </div>
         )}
       </div>
 
@@ -1075,7 +1219,7 @@ export function ClientTable({
       {loading ? (
         <div className="p-6 space-y-3" aria-busy="true" aria-label="Loading clients">
           {[1, 2, 3, 4, 5].map((row) => (
-            <div key={row} className="h-12 w-full rounded-lg bg-slate-100 animate-pulse" />
+            <div key={row} className="h-14 w-full rounded-lg bg-slate-100 animate-pulse" />
           ))}
         </div>
       ) : clients.length === 0 ? (
@@ -1149,29 +1293,40 @@ export function ClientTable({
               style={{ minWidth: `${tableMinWidth}px` }}
               className="w-full table-fixed text-left text-sm"
             >
-              <thead className="sticky top-0 z-10 bg-table-head/95 backdrop-blur-xs border-b border-border">
+              <thead className="sticky top-0 z-20 bg-table-head border-b border-border">
                 <tr className="text-xs font-medium text-slate-500">
-                  {visibleColumns.map((col) => (
-                    <th key={col.key} className="group/th px-4 py-3.5 whitespace-nowrap">
-                      <div className="flex items-center justify-between gap-1.5 min-w-0">
-                        <span className="truncate">{col.label}</span>
-                        {canHideColumn && (
-                          <button
-                            type="button"
-                            onClick={() => handleHideColumn(col.key)}
-                            title={`Hide ${col.label} column`}
-                            aria-label={`Hide ${col.label} column`}
-                            className="opacity-100 sm:opacity-0 sm:group-hover/th:opacity-100 sm:focus-visible:opacity-100 shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-200/80 hover:text-slate-700 transition-opacity cursor-pointer"
-                          >
-                            <X className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                        )}
-                      </div>
-                    </th>
-                  ))}
+                  {visibleColumns.map((col, idx) => {
+                    const isStickyLeft = idx === 0;
+                    return (
+                      <th
+                        key={col.key}
+                        style={{ width: `${col.minWidth}px` }}
+                        className={`group/th px-4 py-3.5 whitespace-nowrap bg-table-head ${
+                          isStickyLeft
+                            ? 'sticky left-0 z-30 shadow-[inset_-1px_0_0_#E2E8F0]'
+                            : ''
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5 min-w-0">
+                          <span className="truncate">{col.label}</span>
+                          {canHideColumn && (
+                            <button
+                              type="button"
+                              onClick={() => handleHideColumn(col.key)}
+                              title={`Hide ${col.label} column`}
+                              aria-label={`Hide ${col.label} column`}
+                              className="opacity-100 sm:opacity-0 sm:group-hover/th:opacity-100 sm:focus-visible:opacity-100 shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-200/80 hover:text-slate-700 transition-opacity cursor-pointer"
+                            >
+                              <X className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+                      </th>
+                    );
+                  })}
                   <th
                     style={{ width: `${actionsColWidth}px` }}
-                    className="px-4 py-3.5 text-right whitespace-nowrap"
+                    className="sticky right-0 z-30 bg-table-head px-4 py-3.5 text-right whitespace-nowrap shadow-[inset_1px_0_0_#E2E8F0]"
                   >
                     Actions
                   </th>
@@ -1179,11 +1334,16 @@ export function ClientTable({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filteredClients.map((client) => (
-                  <tr key={client.id} className="h-12 hover:bg-slate-50/80 transition-colors">
-                    {visibleColumns.map((col) => renderDataCell(client, col.key))}
+                  <tr
+                    key={client.id}
+                    className="group/row h-14 hover:bg-slate-50 transition-colors"
+                  >
+                    {visibleColumns.map((col, idx) =>
+                      renderDataCell(client, col.key, idx === 0)
+                    )}
 
-                    {/* Actions cell */}
-                    <td className="px-4 py-1.5 align-middle text-right whitespace-nowrap">
+                    {/* Sticky Actions cell */}
+                    <td className="sticky right-0 z-10 bg-white group-hover/row:bg-slate-50 px-4 py-1.5 align-middle text-right whitespace-nowrap shadow-[inset_1px_0_0_#E2E8F0]">
                       <div className="inline-flex items-center justify-end gap-1.5">
                         <button
                           type="button"

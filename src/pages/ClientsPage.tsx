@@ -5,6 +5,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   limit,
   onSnapshot,
   orderBy,
@@ -14,6 +15,12 @@ import {
   where,
 } from 'firebase/firestore';
 import { ClientFormModal } from '../components/clients/ClientFormModal';
+import { ClientImportModal } from '../components/clients/ClientImportModal';
+import {
+  ImportExecutionPlan,
+  ImportRollbackRecord,
+  undoClientImportBatch,
+} from '../components/clients/clientImportUtils';
 import {
   ClientTable,
   InlineEditableField,
@@ -41,14 +48,23 @@ interface ToastState {
   type: 'success' | 'error';
   message: string;
   onUndo?: () => Promise<void>;
+  durationMs?: number;
 }
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const FIELD_LABELS: Record<InlineEditableField, string> = {
   name: 'Name',
   fatherName: 'Father Name',
   clientType: 'Client Type',
   mobile: 'Mobile',
+  email: 'Email',
   cnic: 'CNIC',
+  passportNumber: 'Passport No',
+  ntn: 'NTN',
+  incNo: 'INC No',
+  taxYear: 'Tax Year',
+  address: 'Address',
   status: 'Status',
 };
 
@@ -88,6 +104,7 @@ export function ClientsPage() {
   const [missingFilter, setMissingFilter] = useState<MissingFilterValue>('all');
 
   const [showAddModal, setShowAddModal] = useState(false);
+  const [showImportModal, setShowImportModal] = useState(false);
   const [deletingClient, setDeletingClient] = useState<ClientRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -102,8 +119,13 @@ export function ClientsPage() {
   const [undoBusy, setUndoBusy] = useState(false);
 
   const showToast = useCallback(
-    (type: 'success' | 'error', message: string, onUndo?: () => Promise<void>) => {
-      setToast({ id: Date.now(), type, message, onUndo });
+    (
+      type: 'success' | 'error',
+      message: string,
+      onUndo?: () => Promise<void>,
+      durationMs?: number
+    ) => {
+      setToast({ id: Date.now(), type, message, onUndo, durationMs });
     },
     []
   );
@@ -112,7 +134,7 @@ export function ClientsPage() {
     if (!toast) return;
     const timer = window.setTimeout(() => {
       setToast(null);
-    }, 5000);
+    }, toast.durationMs ?? 5000);
     return () => window.clearTimeout(timer);
   }, [toast]);
 
@@ -177,6 +199,30 @@ export function ClientsPage() {
   }, [fetchLimit, missingFilter, canViewLogins, showToast]);
 
   /**
+   * Keeps existing businessDetails/{clientId} documents in sync when INC No or NTN changes.
+   */
+  const syncBusinessFieldIfPresent = async (
+    clientId: string,
+    field: InlineEditableField,
+    value: string
+  ) => {
+    if (field !== 'incNo' && field !== 'ntn') return;
+    try {
+      const businessRef = doc(db, 'businessDetails', clientId);
+      const businessSnap = await getDoc(businessRef);
+      if (businessSnap.exists()) {
+        await updateDoc(businessRef, {
+          [field]: value,
+          updatedAt: serverTimestamp(),
+          updatedBy: currentUserEmail,
+        });
+      }
+    } catch {
+      // Non-blocking if user lacks business_details permission
+    }
+  };
+
+  /**
    * Validates and persists an inline cell edit on a client document.
    * Formats are validated only when a non-empty value is entered; Name cannot be empty.
    */
@@ -187,7 +233,13 @@ export function ClientsPage() {
   ): Promise<boolean> => {
     if (!canEdit) return false;
 
-    const val = nextValue.trim();
+    let val = nextValue.trim();
+    if (field === 'email') {
+      val = val.toLowerCase();
+    } else if (field === 'passportNumber') {
+      val = val.toUpperCase();
+    }
+
     const prev = ((client[field] || '') as string).trim();
     if (val === prev) return true;
 
@@ -211,8 +263,36 @@ export function ClientsPage() {
       showToast('error', 'Mobile number must be 30 characters or fewer.');
       return false;
     }
+    if (field === 'email' && val && !EMAIL_REGEX.test(val)) {
+      showToast('error', 'Please enter a valid Email Address.');
+      return false;
+    }
+    if (field === 'email' && val.length > 254) {
+      showToast('error', 'Email Address must be 254 characters or fewer.');
+      return false;
+    }
     if (field === 'cnic' && val && !CNIC_REGEX.test(val)) {
       showToast('error', 'CNIC Number must follow the format 00000-0000000-0.');
+      return false;
+    }
+    if (field === 'passportNumber' && val.length > 40) {
+      showToast('error', 'Passport No must be 40 characters or fewer.');
+      return false;
+    }
+    if (field === 'ntn' && val.length > 40) {
+      showToast('error', 'NTN must be 40 characters or fewer.');
+      return false;
+    }
+    if (field === 'incNo' && val.length > 60) {
+      showToast('error', 'INC No must be 60 characters or fewer.');
+      return false;
+    }
+    if (field === 'taxYear' && val.length > 30) {
+      showToast('error', 'Tax Year must be 30 characters or fewer.');
+      return false;
+    }
+    if (field === 'address' && val.length > 500) {
+      showToast('error', 'Address must be 500 characters or fewer.');
       return false;
     }
     if (
@@ -240,6 +320,8 @@ export function ClientsPage() {
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, clientPath);
       }
+
+      await syncBusinessFieldIfPresent(client.id, field, val);
 
       const displayClientName = field === 'name' ? val : client.name;
       await logClientActivity({
@@ -282,6 +364,8 @@ export function ClientsPage() {
         handleFirestoreError(err, OperationType.UPDATE, clientPath);
       }
 
+      await syncBusinessFieldIfPresent(client.id, field, '');
+
       await logClientActivity({
         userEmail: currentUserEmail,
         action: 'updated_client',
@@ -298,6 +382,7 @@ export function ClientsPage() {
             updatedAt: serverTimestamp(),
             updatedBy: currentUserEmail,
           });
+          await syncBusinessFieldIfPresent(client.id, field, previousValue);
           await logClientActivity({
             userEmail: currentUserEmail,
             action: 'updated_client',
@@ -416,6 +501,7 @@ export function ClientsPage() {
           setLoginsPopover({ client, anchorRect, openAdd })
         }
         onAddClick={() => setShowAddModal(true)}
+        onImportClick={() => setShowImportModal(true)}
         onViewClick={(c) => navigate(`/clients/${c.id}`)}
         onDeleteClick={(c) => setDeletingClient(c)}
         onInlineSave={handleInlineSave}
@@ -447,6 +533,68 @@ export function ClientsPage() {
           onClose={() => setShowAddModal(false)}
           onSuccess={(msg) => showToast('success', msg)}
           onError={(msg) => showToast('error', msg)}
+        />
+      )}
+
+      {/* Excel Client Import Modal */}
+      {showImportModal && canAdd && (
+        <ClientImportModal
+          currentUserEmail={currentUserEmail}
+          canEdit={canEdit}
+          canAddLogins={canAddLogins}
+          onClose={() => setShowImportModal(false)}
+          onError={(msg) => showToast('error', msg)}
+          onImportComplete={(
+            plan: ImportExecutionPlan,
+            rollback: ImportRollbackRecord,
+            importedFileName: string
+          ) => {
+            const parts: string[] = [];
+            if (plan.createCount > 0) {
+              parts.push(
+                `${plan.createCount} ${plan.createCount === 1 ? 'client' : 'clients'} created`
+              );
+            }
+            if (plan.updateCount > 0) {
+              parts.push(`${plan.updateCount} updated`);
+            }
+            if (plan.loginCount > 0) {
+              parts.push(
+                `${plan.loginCount} ${plan.loginCount === 1 ? 'login' : 'logins'}`
+              );
+            }
+            const summary =
+              parts.length > 0
+                ? `Imported (${importedFileName}): ${parts.join(', ')}.`
+                : `Import finished (${importedFileName}).`;
+
+            const canUndoClients =
+              rollback.createdClientIds.length === 0 || canDelete;
+            const canUndoLogins =
+              rollback.createdLoginIds.length === 0 || canDeleteLogins;
+            const canUndoUpdates =
+              rollback.updatedClients.length === 0 || canEdit;
+            const canUndoBatch =
+              canUndoClients && canUndoLogins && canUndoUpdates;
+
+            showToast(
+              'success',
+              summary,
+              canUndoBatch
+                ? async () => {
+                    await undoClientImportBatch({
+                      rollback,
+                      currentUserEmail,
+                    });
+                    showToast(
+                      'success',
+                      `Undid import (${rollback.createdClientIds.length} clients, ${rollback.createdLoginIds.length} logins removed).`
+                    );
+                  }
+                : undefined,
+              15000
+            );
+          }}
         />
       )}
 

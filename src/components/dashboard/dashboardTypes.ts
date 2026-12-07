@@ -167,6 +167,10 @@ export function formatDashboardActionLabel(action: string): string {
       return 'Updated client';
     case 'deleted_client':
       return 'Deleted client';
+    case 'imported_clients':
+      return 'Imported clients';
+    case 'undid_client_import':
+      return 'Undid client import';
     case 'added_business_details':
       return 'Added business details';
     case 'updated_business_details':

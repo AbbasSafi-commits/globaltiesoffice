@@ -12,11 +12,12 @@ import { DocumentsPage } from './pages/DocumentsPage';
 import { LedgerPage } from './pages/LedgerPage';
 import { LoginPage } from './pages/LoginPage';
 import { PermissionsPage } from './pages/PermissionsPage';
+import { PrivacyPolicyPage } from './pages/PrivacyPolicyPage';
 
 /**
  * Handles authentication gates and protected office routes.
  */
-function AppRouter() {
+function ProtectedAppRouter() {
   const { user, profile, loading, accessDenied, authError, signOut } = useAuth();
 
   if (loading) {
@@ -125,7 +126,10 @@ export default function App() {
   return (
     <BrowserRouter>
       <AuthProvider>
-        <AppRouter />
+        <Routes>
+          <Route path="/privacy" element={<PrivacyPolicyPage />} />
+          <Route path="*" element={<ProtectedAppRouter />} />
+        </Routes>
       </AuthProvider>
     </BrowserRouter>
   );

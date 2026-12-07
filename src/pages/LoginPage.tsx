@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom';
 import { AlertCircle, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
@@ -91,6 +92,15 @@ export function LoginPage() {
           <span>Access is restricted to invited staff profiles.</span>
         </div>
       </div>
+
+      <footer className="mt-6 text-center text-xs text-muted">
+        <Link
+          to="/privacy"
+          className="hover:text-primary underline underline-offset-2 transition-colors"
+        >
+          Privacy Policy
+        </Link>
+      </footer>
     </div>
   );
 }

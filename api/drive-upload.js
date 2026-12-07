@@ -7,8 +7,11 @@ import {
 } from './_lib/auth.js';
 import {
   clearDriveFolderCache,
-  getClientFolderId,
+  getCategoryFolderId,
   getDriveClient,
+  resolveUniqueCategoryFileName,
+  runWithFolderLock,
+  sanitizeDriveName,
 } from './_lib/drive.js';
 
 export const config = {
@@ -24,39 +27,16 @@ const ALLOWED_MIME_TYPES = new Set([
   'application/pdf',
 ]);
 
-const EXTENSION_FOR_MIME = {
-  'image/jpeg': '.jpg',
-  'image/png': '.png',
-  'application/pdf': '.pdf',
-};
-
-function sanitizeFileName(rawName, mimeType) {
-  let decoded = '';
+function decodeRequiredHeader(rawHeader) {
+  if (!rawHeader || Array.isArray(rawHeader)) {
+    return { valid: false, value: '' };
+  }
   try {
-    decoded = decodeURIComponent(String(rawName || '')).trim();
+    const decoded = decodeURIComponent(String(rawHeader)).trim();
+    return { valid: decoded.length > 0, value: decoded };
   } catch {
-    return null;
+    return { valid: false, value: '' };
   }
-
-  // Strip directory components, null bytes, control chars, and path characters
-  const baseName = decoded.split(/[\\/]/).pop() || '';
-  let cleaned = baseName
-    .replace(/[\x00-\x1F\x7F<>:"/\\|?*]/g, '_')
-    .replace(/\s+/g, ' ')
-    .replace(/^\.+/, '')
-    .trim();
-
-  if (!cleaned) {
-    cleaned = `document${EXTENSION_FOR_MIME[mimeType] || ''}`;
-  }
-
-  if (cleaned.length > 180) {
-    const ext = EXTENSION_FOR_MIME[mimeType] || '';
-    const stemMax = Math.max(1, 180 - ext.length);
-    cleaned = `${cleaned.slice(0, stemMax)}${ext}`;
-  }
-
-  return cleaned;
 }
 
 function matchesMimeSignature(buffer, mimeType) {
@@ -145,15 +125,17 @@ export default async function handler(req, res) {
     return;
   }
 
-  const rawFileNameHeader = req.headers['x-file-name'];
-  if (!rawFileNameHeader || Array.isArray(rawFileNameHeader)) {
-    sendJson(res, 400, { error: 'Missing file name header.' });
+  const clientNameHeader = decodeRequiredHeader(req.headers['x-client-name']);
+  const sanitizedClientName = sanitizeDriveName(clientNameHeader.value);
+  if (!clientNameHeader.valid || !sanitizedClientName) {
+    sendJson(res, 400, { error: 'Invalid or missing client name.' });
     return;
   }
 
-  const fileName = sanitizeFileName(rawFileNameHeader, normalizedType);
-  if (!fileName) {
-    sendJson(res, 400, { error: 'Invalid file name encoding.' });
+  const categoryHeader = decodeRequiredHeader(req.headers['x-category']);
+  const sanitizedCategory = sanitizeDriveName(categoryHeader.value);
+  if (!categoryHeader.valid || !sanitizedCategory) {
+    sendJson(res, 400, { error: 'Invalid or missing document category.' });
     return;
   }
 
@@ -190,47 +172,63 @@ export default async function handler(req, res) {
   try {
     const drive = getDriveClient();
 
-    const uploadToClientFolder = async () => {
-      const folderId = await getClientFolderId(clientId);
-      return drive.files.create({
-        requestBody: {
-          name: fileName,
-          parents: [folderId],
-        },
-        media: {
-          mimeType: normalizedType,
-          body: Readable.from(fileBuffer),
-        },
-        fields: 'id, size',
+    const uploadWithStructure = async () => {
+      const folderId = await getCategoryFolderId(
+        clientId,
+        sanitizedClientName,
+        sanitizedCategory
+      );
+
+      return runWithFolderLock(folderId, async () => {
+        const savedName = await resolveUniqueCategoryFileName(
+          folderId,
+          sanitizedCategory,
+          normalizedType
+        );
+
+        const uploadRes = await drive.files.create({
+          requestBody: {
+            name: savedName,
+            parents: [folderId],
+          },
+          media: {
+            mimeType: normalizedType,
+            body: Readable.from(fileBuffer),
+          },
+          fields: 'id, size, name',
+        });
+
+        return { uploadRes, savedName };
       });
     };
 
-    let uploadRes;
+    let result;
     try {
-      uploadRes = await uploadToClientFolder();
+      result = await uploadWithStructure();
     } catch (err) {
-      // Retry once if a cached folder ID was removed externally in Drive
+      // Retry once if a cached folder ID was deleted externally in Drive
       if (err?.code === 404 || err?.status === 404) {
         clearDriveFolderCache();
-        uploadRes = await uploadToClientFolder();
+        result = await uploadWithStructure();
       } else {
         throw err;
       }
     }
 
-    const driveFileId = uploadRes.data?.id;
+    const driveFileId = result.uploadRes.data?.id;
     if (!driveFileId) {
       sendJson(res, 502, { error: 'Failed to store file in Google Drive.' });
       return;
     }
 
-    const reportedSize = Number(uploadRes.data?.size);
+    const reportedSize = Number(result.uploadRes.data?.size);
     sendJson(res, 200, {
       driveFileId,
       size:
         Number.isFinite(reportedSize) && reportedSize > 0
           ? reportedSize
           : fileBuffer.length,
+      savedName: result.uploadRes.data?.name || result.savedName,
     });
   } catch {
     console.error('Drive upload failed for client document.');

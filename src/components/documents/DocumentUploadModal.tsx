@@ -193,15 +193,17 @@ export function DocumentUploadModal({
         );
       }
 
-      const cleanFileName = item.file.name.trim();
+      const originalFileName = item.file.name.trim();
       const effectiveCategory = item.categoryOverride || finalCategory;
 
       // 2. Upload file bytes to Google Drive via /api/drive-upload with XHR progress
       const uploadResult = await uploadFileToDriveApi({
         blob: prepared.blob,
-        fileName: cleanFileName,
+        fileName: originalFileName,
         fileType: prepared.fileType,
         clientId: targetClientId,
+        clientName: targetClientName,
+        category: effectiveCategory,
         onProgress: (pct) => {
           updateQueuedFile(item.localId, (prev) => ({
             ...prev,
@@ -217,13 +219,14 @@ export function DocumentUploadModal({
         status: 'saving',
       }));
 
-      // 3. Save Firestore metadata document (storageType: "drive", driveFileId, no chunks)
+      // 3. Save Firestore metadata document (savedName as fileName, originalFileName for reference)
       let createdDocId = '';
       try {
         const createdRef = await addDoc(collection(db, 'documents'), {
           clientId: targetClientId,
           clientName: targetClientName,
-          fileName: cleanFileName,
+          fileName: uploadResult.savedName,
+          originalFileName,
           category: effectiveCategory,
           note: note.trim(),
           fileType: prepared.fileType,
@@ -253,7 +256,7 @@ export function DocumentUploadModal({
           action: 'uploaded_document',
           clientId: targetClientId,
           targetId: createdDocId,
-          details: `Uploaded "${cleanFileName}" (${effectiveCategory}, ${formatFileSize(uploadResult.size)}) for "${targetClientName}"`,
+          details: `Uploaded "${uploadResult.savedName}" (${effectiveCategory}, ${formatFileSize(uploadResult.size)}) for "${targetClientName}"`,
         });
       } catch {
         // Upload already succeeded; keep document saved

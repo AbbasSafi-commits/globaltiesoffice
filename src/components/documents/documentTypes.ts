@@ -48,6 +48,7 @@ export interface DocumentRecord {
   clientId: string;
   clientName?: string;
   fileName: string;
+  originalFileName?: string;
   category: string;
   note?: string;
   fileType: string;
@@ -321,8 +322,10 @@ export async function uploadFileToDriveApi(params: {
   fileName: string;
   fileType: string;
   clientId: string;
+  clientName: string;
+  category: string;
   onProgress?: (percent: number) => void;
-}): Promise<{ driveFileId: string; size: number }> {
+}): Promise<{ driveFileId: string; size: number; savedName: string }> {
   const token = await getCurrentFirebaseIdToken();
 
   return new Promise((resolve, reject) => {
@@ -333,6 +336,8 @@ export async function uploadFileToDriveApi(params: {
     xhr.setRequestHeader('x-file-name', encodeURIComponent(params.fileName));
     xhr.setRequestHeader('x-file-type', params.fileType);
     xhr.setRequestHeader('x-client-id', params.clientId);
+    xhr.setRequestHeader('x-client-name', encodeURIComponent(params.clientName));
+    xhr.setRequestHeader('x-category', encodeURIComponent(params.category));
 
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && event.total > 0) {
@@ -347,6 +352,7 @@ export async function uploadFileToDriveApi(params: {
           const data = JSON.parse(xhr.responseText || '{}') as {
             driveFileId?: string;
             size?: number;
+            savedName?: string;
           };
           if (!data.driveFileId) {
             reject(new Error('Storage service did not return a Drive file ID.'));
@@ -356,6 +362,10 @@ export async function uploadFileToDriveApi(params: {
           resolve({
             driveFileId: data.driveFileId,
             size: typeof data.size === 'number' && data.size > 0 ? data.size : params.blob.size,
+            savedName:
+              typeof data.savedName === 'string' && data.savedName.trim()
+                ? data.savedName.trim()
+                : params.fileName,
           });
         } catch {
           reject(new Error('Invalid response received from upload server.'));

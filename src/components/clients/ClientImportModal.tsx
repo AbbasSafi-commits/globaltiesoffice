@@ -16,7 +16,9 @@ import {
   DuplicateHandlingMode,
   executeClientImportBatch,
   ExistingClientMatchSnapshot,
+  ExistingFamilyMatchSnapshot,
   fetchExistingClientsForDuplicateCheck,
+  fetchExistingFamiliesForImport,
   IMPORT_FIELD_OPTIONS,
   ImportExecutionPlan,
   ImportFieldKey,
@@ -68,6 +70,7 @@ export function ClientImportModal({
 
   const [checkingDuplicates, setCheckingDuplicates] = useState(false);
   const [existingClients, setExistingClients] = useState<ExistingClientMatchSnapshot[]>([]);
+  const [existingFamilies, setExistingFamilies] = useState<ExistingFamilyMatchSnapshot[]>([]);
   const [duplicateMode, setDuplicateMode] = useState<DuplicateHandlingMode>('skip');
 
   const [importing, setImporting] = useState(false);
@@ -100,10 +103,11 @@ export function ClientImportModal({
       columns,
       rows: parsedSheet.rows,
       existingClients,
+      existingFamilies,
       duplicateMode,
       canAddLogins,
     });
-  }, [step, parsedSheet, columns, existingClients, duplicateMode, canAddLogins]);
+  }, [step, parsedSheet, columns, existingClients, existingFamilies, duplicateMode, canAddLogins]);
 
   const loadSheetIntoMapping = (wb: XLSX.WorkBook, targetSheet: string) => {
     const parsed = parseWorksheet(wb, targetSheet);
@@ -177,8 +181,12 @@ export function ClientImportModal({
     setFileError('');
 
     try {
-      const existing = await fetchExistingClientsForDuplicateCheck();
+      const [existing, families] = await Promise.all([
+        fetchExistingClientsForDuplicateCheck(),
+        fetchExistingFamiliesForImport(),
+      ]);
       setExistingClients(existing);
+      setExistingFamilies(families);
       setStep('preview');
     } catch (err) {
       console.error('Failed to check existing clients for duplicates:', err);
@@ -517,6 +525,10 @@ export function ClientImportModal({
                     {plan.createCount}{' '}
                     {plan.createCount === 1 ? 'client' : 'clients'} will be created,{' '}
                     {plan.loginCount} {plan.loginCount === 1 ? 'login' : 'logins'}
+                    {plan.newFamilyCount > 0 &&
+                      `, ${plan.newFamilyCount} new ${
+                        plan.newFamilyCount === 1 ? 'family' : 'families'
+                      }`}
                   </p>
                   <p className="text-xs text-slate-600 mt-0.5">
                     {plan.updateCount > 0 && `${plan.updateCount} existing updated • `}
@@ -659,6 +671,8 @@ export function ClientImportModal({
                         <th className="px-3 py-2 whitespace-nowrap">Father Name</th>
                         <th className="px-3 py-2 whitespace-nowrap">Mobile</th>
                         <th className="px-3 py-2 whitespace-nowrap">CNIC</th>
+                        <th className="px-3 py-2 whitespace-nowrap">Family</th>
+                        <th className="px-3 py-2 whitespace-nowrap">Relation</th>
                         <th className="px-3 py-2 whitespace-nowrap">Portal</th>
                         <th className="px-3 py-2 whitespace-nowrap">Login ID</th>
                         <th className="px-3 py-2 whitespace-nowrap">Password</th>
@@ -670,7 +684,7 @@ export function ClientImportModal({
                       {visiblePreviewRows.length === 0 ? (
                         <tr>
                           <td
-                            colSpan={11}
+                            colSpan={13}
                             className="px-4 py-8 text-center text-slate-500"
                           >
                             No valid client rows found to preview.
@@ -723,6 +737,12 @@ export function ClientImportModal({
                             </td>
                             <td className="px-3 py-2 font-mono tabular-nums whitespace-nowrap">
                               {row.clientFields.cnic || '—'}
+                            </td>
+                            <td className="px-3 py-2 max-w-[140px] truncate">
+                              {row.clientFields.familyName || '—'}
+                            </td>
+                            <td className="px-3 py-2 max-w-[100px] truncate">
+                              {row.clientFields.familyRole || '—'}
                             </td>
                             <td className="px-3 py-2 max-w-[120px] truncate">
                               {row.loginDraft?.departmentName || '—'}

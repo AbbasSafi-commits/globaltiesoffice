@@ -31,8 +31,10 @@ import {
   ClientRecord,
   ClientStatus,
   CNIC_REGEX,
+  FamilyGroupRecord,
   logClientActivity,
 } from '../components/clients/clientTypes';
+import { syncFamilyMemberCount } from '../components/clients/familyUtils';
 import {
   ClientLoginsPopover,
   PopoverAnchorRect,
@@ -93,6 +95,7 @@ export function ClientsPage() {
   const canDeleteLogins = can('portal_logins', 'delete');
 
   const [clients, setClients] = useState<ClientRecord[]>([]);
+  const [familyGroups, setFamilyGroups] = useState<FamilyGroupRecord[]>([]);
   const [fetchLimit, setFetchLimit] = useState(PAGE_SIZE);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -101,6 +104,7 @@ export function ClientsPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [familyFilter, setFamilyFilter] = useState('all');
   const [missingFilter, setMissingFilter] = useState<MissingFilterValue>('all');
 
   const [showAddModal, setShowAddModal] = useState(false);
@@ -138,27 +142,65 @@ export function ClientsPage() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // Reset pagination when Missing filter toggles
+  // Subscribe non-blockingly to familyGroups for table column and Family filter dropdown
+  useEffect(() => {
+    const unsubscribe = onSnapshot(
+      collection(db, 'familyGroups'),
+      (snapshot) => {
+        const list: FamilyGroupRecord[] = snapshot.docs.map((docSnap) => ({
+          id: docSnap.id,
+          ...(docSnap.data() as Omit<FamilyGroupRecord, 'id'>),
+        }));
+        setFamilyGroups(list);
+      },
+      () => {
+        setFamilyGroups([]);
+      }
+    );
+    return () => unsubscribe();
+  }, []);
+
+  // Reset pagination when Missing or specific Family filter toggles
   const handleMissingFilterChange = (val: MissingFilterValue) => {
     setLoading(true);
     setFetchLimit(PAGE_SIZE);
     setMissingFilter(val);
   };
 
-  // Subscribe to paginated client records (either all newest-first, or loginCount == 0 when Missing: Logins is active)
+  const handleFamilyFilterChange = (val: string) => {
+    if (
+      (val !== 'all' && val !== 'none') ||
+      (familyFilter !== 'all' && familyFilter !== 'none')
+    ) {
+      setLoading(true);
+      setFetchLimit(PAGE_SIZE);
+    }
+    setFamilyFilter(val);
+  };
+
+  // Subscribe to paginated client records (all newest-first, loginCount == 0, or specific familyId)
   useEffect(() => {
     const useMissingLoginsQuery = missingFilter === 'logins' && canViewLogins;
+    const useSpecificFamilyQuery =
+      !useMissingLoginsQuery && familyFilter !== 'all' && familyFilter !== 'none';
+
     const clientsQuery = useMissingLoginsQuery
       ? query(
           collection(db, 'clients'),
           where('loginCount', '==', 0),
           limit(fetchLimit + 1)
         )
-      : query(
-          collection(db, 'clients'),
-          orderBy('createdAt', 'desc'),
-          limit(fetchLimit + 1)
-        );
+      : useSpecificFamilyQuery
+        ? query(
+            collection(db, 'clients'),
+            where('familyId', '==', familyFilter),
+            limit(fetchLimit + 1)
+          )
+        : query(
+            collection(db, 'clients'),
+            orderBy('createdAt', 'desc'),
+            limit(fetchLimit + 1)
+          );
 
     const unsubscribe = onSnapshot(
       clientsQuery,
@@ -173,7 +215,7 @@ export function ClientsPage() {
         }));
 
         // Sort filtered page newest-first in memory to avoid requiring a composite index
-        if (useMissingLoginsQuery) {
+        if (useMissingLoginsQuery || useSpecificFamilyQuery) {
           items.sort(
             (a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt)
           );
@@ -196,7 +238,7 @@ export function ClientsPage() {
     );
 
     return () => unsubscribe();
-  }, [fetchLimit, missingFilter, canViewLogins, showToast]);
+  }, [fetchLimit, missingFilter, familyFilter, canViewLogins, showToast]);
 
   /**
    * Keeps existing businessDetails/{clientId} documents in sync when INC No or NTN changes.
@@ -432,6 +474,12 @@ export function ClientsPage() {
         handleFirestoreError(err, OperationType.DELETE, clientPath);
       }
 
+      if (deletingClient.familyId) {
+        await syncFamilyMemberCount(deletingClient.familyId, currentUserEmail).catch(
+          () => undefined
+        );
+      }
+
       await logClientActivity({
         userEmail: currentUserEmail,
         action: 'deleted_client',
@@ -476,6 +524,7 @@ export function ClientsPage() {
 
       <ClientTable
         clients={clients}
+        families={familyGroups}
         loading={loading}
         hasMore={hasMore}
         loadingMore={loadingMore}
@@ -486,6 +535,8 @@ export function ClientsPage() {
         onTypeFilterChange={setTypeFilter}
         statusFilter={statusFilter}
         onStatusFilterChange={setStatusFilter}
+        familyFilter={familyFilter}
+        onFamilyFilterChange={handleFamilyFilterChange}
         missingFilter={missingFilter}
         onMissingFilterChange={handleMissingFilterChange}
         userKey={currentUserEmail}
@@ -529,6 +580,7 @@ export function ClientsPage() {
       {/* Add Client Modal */}
       {showAddModal && canAdd && (
         <ClientFormModal
+          families={familyGroups}
           currentUserEmail={currentUserEmail}
           onClose={() => setShowAddModal(false)}
           onSuccess={(msg) => showToast('success', msg)}
@@ -561,6 +613,11 @@ export function ClientsPage() {
             if (plan.loginCount > 0) {
               parts.push(
                 `${plan.loginCount} ${plan.loginCount === 1 ? 'login' : 'logins'}`
+              );
+            }
+            if (plan.newFamilyCount > 0) {
+              parts.push(
+                `${plan.newFamilyCount} ${plan.newFamilyCount === 1 ? 'family' : 'families'}`
               );
             }
             const summary =

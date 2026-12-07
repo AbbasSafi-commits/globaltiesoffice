@@ -22,6 +22,20 @@ service cloud.firestore {
       return isSuperAdmin() || (isActive() &&
         myProfile().permissions.get(module, {}).get(action, false) == true);
     }
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function isValidFamilyGroup(data) {
+      return data.keys().hasAll(['familyName', 'memberCount', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy']) &&
+        data.keys().hasOnly(['familyName', 'memberCount', 'importBatchId', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy']) &&
+        data.familyName is string && data.familyName.size() >= 1 && data.familyName.size() <= 100 &&
+        data.memberCount is int && data.memberCount >= 0 && data.memberCount <= 100000 &&
+        data.createdBy is string && data.createdBy.size() >= 3 && data.createdBy.size() <= 254 &&
+        data.updatedBy is string && data.updatedBy.size() >= 3 && data.updatedBy.size() <= 254 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (!('importBatchId' in data) || (data.importBatchId is string && data.importBatchId.size() <= 128));
+    }
 
     // Invited users list
     match /profiles/{email} {
@@ -39,6 +53,25 @@ service cloud.firestore {
       allow create: if can('clients', 'add');
       allow update: if can('clients', 'edit');
       allow delete: if can('clients', 'delete');
+    }
+    match /familyGroups/{id} {
+      allow read:   if can('clients', 'view') || can('documents', 'add');
+      allow create: if isValidId(id) &&
+        isValidFamilyGroup(request.resource.data) &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time &&
+        request.resource.data.createdBy == myEmail() &&
+        request.resource.data.updatedBy == myEmail() &&
+        (can('clients', 'add') || can('clients', 'edit'));
+      allow update: if isValidId(id) &&
+        isValidFamilyGroup(request.resource.data) &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.createdBy == resource.data.createdBy &&
+        request.resource.data.updatedAt == request.time &&
+        request.resource.data.updatedBy == myEmail() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['familyName', 'memberCount', 'updatedAt', 'updatedBy']) &&
+        (can('clients', 'add') || can('clients', 'edit') || can('clients', 'delete'));
+      allow delete: if isValidId(id) && (can('clients', 'edit') || can('clients', 'delete'));
     }
     match /ledger/{id} {
       allow read:   if can('ledger', 'view');

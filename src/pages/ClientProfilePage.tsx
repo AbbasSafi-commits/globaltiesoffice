@@ -1,13 +1,28 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { AlertCircle, ArrowLeft, CheckCircle2, Pencil, Phone, X } from 'lucide-react';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { AlertCircle, ArrowLeft, CheckCircle2, Pencil, Phone, Users, X } from 'lucide-react';
+import { collection, doc, onSnapshot } from 'firebase/firestore';
 import { ClientAvatar } from '../components/clients/ClientAvatar';
 import { ClientBusinessTab } from '../components/clients/ClientBusinessTab';
 import { ClientDetailsTab } from '../components/clients/ClientDetailsTab';
 import { ClientFormModal } from '../components/clients/ClientFormModal';
 import { ClientServicesTab } from '../components/clients/ClientServicesTab';
-import { ClientRecord, ClientStatus } from '../components/clients/clientTypes';
+import {
+  ClientRecord,
+  ClientStatus,
+  FamilyGroupRecord,
+} from '../components/clients/clientTypes';
+import {
+  DeleteFamilyModal,
+  RenameFamilyModal,
+} from '../components/clients/FamilyManageModals';
+import { FamilyPicker } from '../components/clients/FamilyPicker';
+import {
+  applyClientFamilyChange,
+  createFamilyGroup,
+  deleteFamilyGroup,
+  renameFamilyGroup,
+} from '../components/clients/familyUtils';
 import { ClientDocumentsTab } from '../components/documents/ClientDocumentsTab';
 import { ClientLedgerTab } from '../components/ledger/ClientLedgerTab';
 import { ClientLoginsTab } from '../components/logins/ClientLoginsTab';
@@ -64,9 +79,14 @@ export function ClientProfilePage() {
   const canViewLogins = can('portal_logins', 'view');
   const canViewLedger = can('ledger', 'view');
   const canViewDocuments = can('documents', 'view');
+  const canMoveDriveFolder = can('documents', 'add');
 
   const initialTabParam = searchParams.get('tab') as ProfileTabKey | null;
   const [client, setClient] = useState<ClientRecord | null>(null);
+  const [familyGroups, setFamilyGroups] = useState<FamilyGroupRecord[]>([]);
+  const [savingFamily, setSavingFamily] = useState(false);
+  const [renamingFamily, setRenamingFamily] = useState<FamilyGroupRecord | null>(null);
+  const [deletingFamily, setDeletingFamily] = useState<FamilyGroupRecord | null>(null);
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [activeTab, setActiveTab] = useState<ProfileTabKey>(initialTabParam || 'details');
@@ -121,6 +141,87 @@ export function ClientProfilePage() {
 
     return () => unsubscribe();
   }, [id, showToast]);
+
+  // Subscribe non-blockingly to familyGroups
+  useEffect(() => {
+    const unsubscribe = onSnapshot(
+      collection(db, 'familyGroups'),
+      (snapshot) => {
+        const list: FamilyGroupRecord[] = snapshot.docs.map((docSnap) => ({
+          id: docSnap.id,
+          ...(docSnap.data() as Omit<FamilyGroupRecord, 'id'>),
+        }));
+        setFamilyGroups(list);
+      },
+      () => {
+        setFamilyGroups([]);
+      }
+    );
+    return () => unsubscribe();
+  }, []);
+
+  const currentFamily = client?.familyId
+    ? familyGroups.find((f) => f.id === client.familyId) || null
+    : null;
+
+  const handleHeaderFamilyChange = async (
+    nextFamilyId: string,
+    nextRole: string,
+    overrideFamilyList?: FamilyGroupRecord[]
+  ) => {
+    if (!client || !canEditClient || savingFamily) return;
+    const oldFamilyId = (client.familyId || '').trim();
+    const oldRole = (client.familyRole || '').trim();
+    const cleanNextId = nextFamilyId.trim();
+    const cleanNextRole = cleanNextId ? nextRole.trim() : '';
+    if (oldFamilyId === cleanNextId && oldRole === cleanNextRole) return;
+
+    const lookupList = overrideFamilyList || familyGroups;
+    const oldFamilyName =
+      lookupList.find((f) => f.id === oldFamilyId)?.familyName || '';
+    const nextFamilyName =
+      lookupList.find((f) => f.id === cleanNextId)?.familyName || '';
+
+    setSavingFamily(true);
+    try {
+      const outcome = await applyClientFamilyChange({
+        clientId: client.id,
+        clientName: client.name,
+        oldFamilyId,
+        oldFamilyName,
+        nextFamilyId: cleanNextId,
+        nextFamilyName,
+        nextFamilyRole: cleanNextRole,
+        currentUserEmail,
+        canMoveDriveFolder,
+      });
+
+      if (outcome.driveStatus === 'failed' && outcome.driveMessage) {
+        showToast(
+          'error',
+          `Family updated, but Drive folder move failed: ${outcome.driveMessage}`
+        );
+      } else if (oldFamilyId !== cleanNextId) {
+        const baseMsg = cleanNextId
+          ? `Linked "${client.name}" to ${nextFamilyName || 'family'}.`
+          : `Removed "${client.name}" from family.`;
+        const driveNote =
+          outcome.driveStatus === 'moved' && outcome.driveMessage
+            ? ` ${outcome.driveMessage}`
+            : '';
+        showToast('success', `${baseMsg}${driveNote}`);
+      } else {
+        showToast('success', `Updated family relation for "${client.name}".`);
+      }
+    } catch (err) {
+      showToast(
+        'error',
+        err instanceof Error ? err.message : 'Unable to update family assignment.'
+      );
+    } finally {
+      setSavingFamily(false);
+    }
+  };
 
   const tabs: { key: ProfileTabKey; label: string; visible: boolean }[] = [
     { key: 'details', label: 'Details', visible: true },
@@ -190,56 +291,109 @@ export function ClientProfilePage() {
       </div>
 
       {/* Profile Header */}
-      <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 print:hidden">
-        <div className="flex items-start gap-4">
-          <ClientAvatar name={client.name} photoData={client.photoData} size="md" />
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <h1 className="text-2xl font-semibold text-slate-900 tracking-tight">
-                {client.name}
-              </h1>
-              {client.clientType && (
-                <span className="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium bg-slate-100 text-slate-700">
-                  {client.clientType}
-                </span>
-              )}
-              <span
-                className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${getStatusBadgeClass(
-                  client.status
-                )}`}
-              >
-                {client.status}
-              </span>
-            </div>
-
-            {(client.mobile || client.fatherName) && (
-              <div className="flex items-center gap-2 text-sm text-slate-500">
-                {client.mobile && (
-                  <>
-                    <Phone className="h-3.5 w-3.5 text-slate-400 shrink-0" aria-hidden="true" />
-                    <span className="font-mono tabular-nums text-slate-700">{client.mobile}</span>
-                  </>
-                )}
-                {client.mobile && client.fatherName && (
-                  <span className="text-slate-300" aria-hidden="true">
-                    ·
+      <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-xs space-y-4 print:hidden">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div className="flex items-start gap-4">
+            <ClientAvatar name={client.name} photoData={client.photoData} size="md" />
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-2xl font-semibold text-slate-900 tracking-tight">
+                  {client.name}
+                </h1>
+                {client.clientType && (
+                  <span className="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium bg-slate-100 text-slate-700">
+                    {client.clientType}
                   </span>
                 )}
-                {client.fatherName && <span>S/O {client.fatherName}</span>}
+                <span
+                  className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${getStatusBadgeClass(
+                    client.status
+                  )}`}
+                >
+                  {client.status}
+                </span>
+              </div>
+
+              {(client.mobile || client.fatherName) && (
+                <div className="flex items-center gap-2 text-sm text-slate-500">
+                  {client.mobile && (
+                    <>
+                      <Phone className="h-3.5 w-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                      <span className="font-mono tabular-nums text-slate-700">{client.mobile}</span>
+                    </>
+                  )}
+                  {client.mobile && client.fatherName && (
+                    <span className="text-slate-300" aria-hidden="true">
+                      ·
+                    </span>
+                  )}
+                  {client.fatherName && <span>S/O {client.fatherName}</span>}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {canEditClient && (
+            <button
+              type="button"
+              onClick={() => setShowEditModal(true)}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto shadow-xs cursor-pointer"
+            >
+              <Pencil className="h-4 w-4 text-slate-500" aria-hidden="true" />
+              <span>Edit</span>
+            </button>
+          )}
+        </div>
+
+        {/* Header Family Selector (Editable for editors, compact badge for viewers) */}
+        {(canEditClient || client.familyId) && (
+          <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-3">
+            <span className="text-xs font-medium text-slate-500">Family:</span>
+            {canEditClient ? (
+              <FamilyPicker
+                families={familyGroups}
+                selectedFamilyId={client.familyId || ''}
+                selectedRole={client.familyRole || ''}
+                suggestedSourceFatherName={client.fatherName}
+                suggestedSourceClientName={client.name}
+                disabled={savingFamily}
+                compact={true}
+                canEdit={canEditClient}
+                onChange={(nextId, nextRole) => {
+                  void handleHeaderFamilyChange(nextId, nextRole);
+                }}
+                onCreateFamily={async (newName) => {
+                  const created = await createFamilyGroup({
+                    familyName: newName,
+                    currentUserEmail,
+                  });
+                  setFamilyGroups((prev) =>
+                    prev.some((f) => f.id === created.id) ? prev : [...prev, created]
+                  );
+                  await handleHeaderFamilyChange(
+                    created.id,
+                    client.familyRole || '',
+                    [...familyGroups, created]
+                  );
+                  return created;
+                }}
+                onRequestRenameFamily={(fam) => setRenamingFamily(fam)}
+                onRequestDeleteFamily={(fam) => setDeletingFamily(fam)}
+              />
+            ) : (
+              <div className="inline-flex items-center gap-2 text-xs">
+                <span className="inline-flex items-center gap-1 rounded-full bg-blue-50 px-2.5 py-0.5 font-medium text-primary">
+                  <Users className="h-3 w-3" aria-hidden="true" />
+                  <span>{currentFamily?.familyName || 'Family Group'}</span>
+                </span>
+                {client.familyRole && (
+                  <span className="inline-flex items-center rounded-full bg-slate-100 px-2.5 py-0.5 font-medium text-slate-700">
+                    {client.familyRole}
+                  </span>
+                )}
               </div>
             )}
           </div>
-        </div>
-
-        {canEditClient && (
-          <button
-            type="button"
-            onClick={() => setShowEditModal(true)}
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto shadow-xs cursor-pointer"
-          >
-            <Pencil className="h-4 w-4 text-slate-500" aria-hidden="true" />
-            <span>Edit</span>
-          </button>
         )}
       </div>
 
@@ -271,7 +425,12 @@ export function ClientProfilePage() {
 
       {/* Tab Content */}
       <div>
-        {currentTab === 'details' && <ClientDetailsTab client={client} />}
+        {currentTab === 'details' && (
+          <ClientDetailsTab
+            client={client}
+            familyName={currentFamily?.familyName}
+          />
+        )}
 
         {currentTab === 'business' && canViewBusiness && (
           <ClientBusinessTab
@@ -314,6 +473,8 @@ export function ClientProfilePage() {
           <ClientDocumentsTab
             clientId={client.id}
             clientName={client.name}
+            familyId={client.familyId}
+            familyName={currentFamily?.familyName}
             onSuccess={(msg) => showToast('success', msg)}
             onError={(msg) => showToast('error', msg)}
           />
@@ -324,10 +485,46 @@ export function ClientProfilePage() {
       {showEditModal && canEditClient && (
         <ClientFormModal
           existingClient={client}
+          families={familyGroups}
           currentUserEmail={currentUserEmail}
           onClose={() => setShowEditModal(false)}
           onSuccess={(msg) => showToast('success', msg)}
           onError={(msg) => showToast('error', msg)}
+        />
+      )}
+
+      {renamingFamily && (
+        <RenameFamilyModal
+          family={renamingFamily}
+          onClose={() => setRenamingFamily(null)}
+          onConfirm={async (newName) => {
+            await renameFamilyGroup({
+              familyId: renamingFamily.id,
+              oldName: renamingFamily.familyName,
+              newName,
+              currentUserEmail,
+            });
+            showToast('success', `Renamed family to "${newName}".`);
+          }}
+        />
+      )}
+
+      {deletingFamily && (
+        <DeleteFamilyModal
+          family={deletingFamily}
+          onClose={() => setDeletingFamily(null)}
+          onConfirm={async () => {
+            const result = await deleteFamilyGroup({
+              familyId: deletingFamily.id,
+              familyName: deletingFamily.familyName,
+              currentUserEmail,
+              canMoveDriveFolder,
+            });
+            showToast(
+              'success',
+              `Deleted family "${deletingFamily.familyName}" (${result.unlinkedCount} unlinked).`
+            );
+          }}
         />
       )}
 

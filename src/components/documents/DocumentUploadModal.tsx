@@ -40,6 +40,10 @@ interface DocumentUploadModalProps {
   /** Fixed client when opened inside Client Profile; optional when opened from main /documents page. */
   clientId?: string;
   clientName?: string;
+  familyId?: string;
+  familyName?: string;
+  /** Optional map of familyId -> familyName when uploading from the main Documents page. */
+  familyNamesMap?: Record<string, string>;
   /** Optional list of clients when uploading from the main Documents page. */
   clientsList?: ClientRecord[];
   currentUserEmail: string;
@@ -56,6 +60,9 @@ interface DocumentUploadModalProps {
 export function DocumentUploadModal({
   clientId: fixedClientId,
   clientName: fixedClientName,
+  familyId: fixedFamilyId,
+  familyName: fixedFamilyName,
+  familyNamesMap,
   clientsList,
   currentUserEmail,
   onClose,
@@ -75,12 +82,27 @@ export function DocumentUploadModal({
   const [uploading, setUploading] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
 
+  const selectedClientRecord = !fixedClientId
+    ? clientsList?.find((c) => c.id === selectedClientId) || null
+    : null;
+
   const resolvedClient = fixedClientId
-    ? { id: fixedClientId, name: fixedClientName || 'Client' }
-    : clientsList?.find((c) => c.id === selectedClientId)
+    ? {
+        id: fixedClientId,
+        name: fixedClientName || 'Client',
+        familyId: (fixedFamilyId || '').trim(),
+        familyName:
+          (fixedFamilyName || '').trim() ||
+          (fixedFamilyId ? familyNamesMap?.[fixedFamilyId] || '' : ''),
+      }
+    : selectedClientRecord
       ? {
-          id: selectedClientId,
-          name: clientsList.find((c) => c.id === selectedClientId)!.name,
+          id: selectedClientRecord.id,
+          name: selectedClientRecord.name,
+          familyId: (selectedClientRecord.familyId || '').trim(),
+          familyName: selectedClientRecord.familyId
+            ? familyNamesMap?.[selectedClientRecord.familyId] || ''
+            : '',
         }
       : null;
 
@@ -169,7 +191,9 @@ export function DocumentUploadModal({
   const uploadSingleFile = async (
     item: QueuedFile,
     targetClientId: string,
-    targetClientName: string
+    targetClientName: string,
+    targetFamilyId: string,
+    targetFamilyName: string
   ): Promise<{ ok: boolean; errorMessage?: string }> => {
     updateQueuedFile(item.localId, (prev) => ({
       ...prev,
@@ -204,6 +228,8 @@ export function DocumentUploadModal({
         clientId: targetClientId,
         clientName: targetClientName,
         category: effectiveCategory,
+        familyId: targetFamilyId || undefined,
+        familyName: targetFamilyName || undefined,
         onProgress: (pct) => {
           updateQueuedFile(item.localId, (prev) => ({
             ...prev,
@@ -308,7 +334,13 @@ export function DocumentUploadModal({
       // Upload all queued files concurrently with independent progress bars
       const results = await Promise.all(
         pendingItems.map((item) =>
-          uploadSingleFile(item, resolvedClient.id, resolvedClient.name)
+          uploadSingleFile(
+            item,
+            resolvedClient.id,
+            resolvedClient.name,
+            resolvedClient.familyId,
+            resolvedClient.familyName
+          )
         )
       );
 

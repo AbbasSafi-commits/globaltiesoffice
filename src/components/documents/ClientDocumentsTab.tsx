@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Upload } from 'lucide-react';
-import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { collection, doc, getDoc, onSnapshot, query, where } from 'firebase/firestore';
 import { useAuth } from '../../context/AuthContext';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { DocumentListSection } from './DocumentListSection';
@@ -10,6 +10,8 @@ import { DocumentRecord } from './documentTypes';
 interface ClientDocumentsTabProps {
   clientId: string;
   clientName: string;
+  familyId?: string;
+  familyName?: string;
   onSuccess: (msg: string) => void;
   onError: (msg: string) => void;
 }
@@ -21,6 +23,8 @@ interface ClientDocumentsTabProps {
 export function ClientDocumentsTab({
   clientId,
   clientName,
+  familyId,
+  familyName,
   onSuccess,
   onError,
 }: ClientDocumentsTabProps) {
@@ -33,6 +37,34 @@ export function ClientDocumentsTab({
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [showUploadModal, setShowUploadModal] = useState(false);
+  const [resolvedFamilyName, setResolvedFamilyName] = useState(familyName || '');
+
+  useEffect(() => {
+    if (familyName) {
+      setResolvedFamilyName(familyName);
+      return;
+    }
+    if (!familyId) {
+      setResolvedFamilyName('');
+      return;
+    }
+    let cancelled = false;
+    getDoc(doc(db, 'familyGroups', familyId))
+      .then((snap) => {
+        if (!cancelled && snap.exists()) {
+          const data = snap.data() as { familyName?: unknown };
+          if (typeof data.familyName === 'string') {
+            setResolvedFamilyName(data.familyName);
+          }
+        }
+      })
+      .catch(() => {
+        // Non-blocking if familyGroups read is unavailable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [familyId, familyName]);
 
   useEffect(() => {
     const docsQuery = query(
@@ -107,6 +139,8 @@ export function ClientDocumentsTab({
         <DocumentUploadModal
           clientId={clientId}
           clientName={clientName}
+          familyId={familyId}
+          familyName={resolvedFamilyName}
           currentUserEmail={currentUserEmail}
           onClose={() => setShowUploadModal(false)}
           onSuccess={onSuccess}

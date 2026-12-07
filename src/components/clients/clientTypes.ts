@@ -45,6 +45,30 @@ export const SUGGESTED_SERVICE_NAMES = [
   'Trademark Registration',
 ] as const;
 
+export const FAMILY_ROLE_OPTIONS = [
+  'Father',
+  'Mother',
+  'Son',
+  'Daughter',
+  'Husband',
+  'Wife',
+  'Brother',
+  'Sister',
+  'Other',
+] as const;
+
+export type FamilyRole = (typeof FAMILY_ROLE_OPTIONS)[number];
+
+export interface FamilyGroupRecord {
+  id: string;
+  familyName: string;
+  memberCount: number;
+  createdAt?: { toDate?: () => Date } | null;
+  createdBy?: string;
+  updatedAt?: { toDate?: () => Date } | null;
+  updatedBy?: string;
+}
+
 export interface ClientRecord {
   id: string;
   name: string;
@@ -71,6 +95,8 @@ export interface ClientRecord {
   notes: string;
   loginCount?: number;
   loginDepartments?: string[];
+  familyId?: string;
+  familyRole?: string;
   importBatchId?: string;
   createdAt?: { toDate?: () => Date } | null;
   createdBy?: string;
@@ -196,8 +222,13 @@ export async function logClientActivity(params: {
     | 'updated_business_details'
     | 'added_case'
     | 'updated_case'
-    | 'deleted_case';
-  module?: 'clients' | 'business_details';
+    | 'deleted_case'
+    | 'created_family'
+    | 'renamed_family'
+    | 'deleted_family'
+    | 'linked_family'
+    | 'unlinked_family';
+  module?: 'clients' | 'business_details' | 'family_groups';
   targetId: string;
   details: string;
 }): Promise<void> {

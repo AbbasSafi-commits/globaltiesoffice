@@ -133,6 +133,8 @@
         "ntn": { "type": "string", "maxLength": 40 },
         "clientType": { "type": "string", "minLength": 1, "maxLength": 80 },
         "status": { "type": "string", "enum": ["Active", "Pending", "Completed", "On Hold"] },
+        "familyId": { "type": "string", "maxLength": 128 },
+        "familyRole": { "type": "string", "maxLength": 40 },
         "notes": { "type": "string", "maxLength": 2000 },
         "createdAt": { "type": "string", "format": "date-time" },
         "createdBy": { "type": "string", "format": "email" },
@@ -140,6 +142,21 @@
         "updatedBy": { "type": "string", "format": "email" }
       },
       "required": ["name", "nameLower", "mobile", "clientType", "status", "createdAt", "createdBy"]
+    },
+    "FamilyGroup": {
+      "title": "FamilyGroup",
+      "description": "Shared family group linking related client profiles into one Google Drive folder.",
+      "type": "object",
+      "properties": {
+        "familyName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "memberCount": { "type": "number" },
+        "importBatchId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "format": "email" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "format": "email" }
+      },
+      "required": ["familyName", "memberCount", "createdAt", "createdBy", "updatedAt", "updatedBy"]
     },
     "BusinessDetails": {
       "title": "BusinessDetails",
@@ -299,6 +316,10 @@
     "/clients/{id}": {
       "schema": { "$ref": "Client" },
       "description": "Stores office client personal, identity, and classification records."
+    },
+    "/familyGroups/{id}": {
+      "schema": { "$ref": "FamilyGroup" },
+      "description": "Stores family group metadata linking related clients to a shared Google Drive folder."
     },
     "/businessDetails/{id}": {
       "schema": { "$ref": "BusinessDetails" },

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, Upload, X } from 'lucide-react';
 import { collection, onSnapshot } from 'firebase/firestore';
-import { ClientRecord } from '../components/clients/clientTypes';
+import { ClientRecord, FamilyGroupRecord } from '../components/clients/clientTypes';
 import { DocumentListSection } from '../components/documents/DocumentListSection';
 import { DocumentUploadModal } from '../components/documents/DocumentUploadModal';
 import { DocumentRecord } from '../components/documents/documentTypes';
@@ -29,6 +29,7 @@ export function DocumentsPage() {
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
   const [clientsMap, setClientsMap] = useState<Record<string, ClientRecord>>({});
   const [clientsList, setClientsList] = useState<ClientRecord[]>([]);
+  const [familyNamesMap, setFamilyNamesMap] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
@@ -97,6 +98,28 @@ export function DocumentsPage() {
     return () => unsubscribe();
   }, [canViewClients]);
 
+  // Subscribe non-blockingly to familyGroups so Drive uploads nest inside family folders
+  useEffect(() => {
+    if (!canAdd) return;
+    const unsubscribe = onSnapshot(
+      collection(db, 'familyGroups'),
+      (snapshot) => {
+        const map: Record<string, string> = {};
+        for (const docSnap of snapshot.docs) {
+          const data = docSnap.data() as Omit<FamilyGroupRecord, 'id'>;
+          if (data.familyName) {
+            map[docSnap.id] = data.familyName;
+          }
+        }
+        setFamilyNamesMap(map);
+      },
+      () => {
+        setFamilyNamesMap({});
+      }
+    );
+    return () => unsubscribe();
+  }, [canAdd]);
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -140,6 +163,7 @@ export function DocumentsPage() {
       {showUploadModal && canAdd && (
         <DocumentUploadModal
           clientsList={clientsList}
+          familyNamesMap={familyNamesMap}
           currentUserEmail={currentUserEmail}
           onClose={() => setShowUploadModal(false)}
           onSuccess={(msg) => showToast('success', msg)}

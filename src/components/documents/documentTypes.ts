@@ -324,6 +324,8 @@ export async function uploadFileToDriveApi(params: {
   clientId: string;
   clientName: string;
   category: string;
+  familyId?: string;
+  familyName?: string;
   onProgress?: (percent: number) => void;
 }): Promise<{ driveFileId: string; size: number; savedName: string }> {
   const token = await getCurrentFirebaseIdToken();
@@ -338,6 +340,10 @@ export async function uploadFileToDriveApi(params: {
     xhr.setRequestHeader('x-client-id', params.clientId);
     xhr.setRequestHeader('x-client-name', encodeURIComponent(params.clientName));
     xhr.setRequestHeader('x-category', encodeURIComponent(params.category));
+    if (params.familyId && params.familyName) {
+      xhr.setRequestHeader('x-family-id', params.familyId);
+      xhr.setRequestHeader('x-family-name', encodeURIComponent(params.familyName));
+    }
 
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && event.total > 0) {

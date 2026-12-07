@@ -1,8 +1,14 @@
-import { AlertTriangle } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { AlertTriangle, ChevronRight, Users } from 'lucide-react';
+import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { db } from '../../lib/firebase';
+import { ClientAvatar } from './ClientAvatar';
 import { ClientRecord, formatClientDate, getExpiryWarning } from './clientTypes';
 
 interface ClientDetailsTabProps {
   client: ClientRecord;
+  familyName?: string;
 }
 
 function ReadOnlyField({
@@ -47,11 +53,51 @@ function ReadOnlyField({
 
 /**
  * Read-only cards displaying client personal, identity (with CNIC/Passport expiry warnings),
- * and notes metadata.
+ * Family members card (when assigned to a family), and notes metadata.
  */
-export function ClientDetailsTab({ client }: ClientDetailsTabProps) {
+export function ClientDetailsTab({ client, familyName }: ClientDetailsTabProps) {
   const cnicWarning = getExpiryWarning(client.cnicExpiryDate);
   const passportWarning = getExpiryWarning(client.passportExpiryDate);
+  const [familyMembers, setFamilyMembers] = useState<ClientRecord[]>([]);
+  const [loadingMembers, setLoadingMembers] = useState(false);
+
+  useEffect(() => {
+    const famId = (client.familyId || '').trim();
+    if (!famId) {
+      setFamilyMembers([]);
+      setLoadingMembers(false);
+      return;
+    }
+
+    setLoadingMembers(true);
+    const membersQuery = query(
+      collection(db, 'clients'),
+      where('familyId', '==', famId)
+    );
+
+    const unsubscribe = onSnapshot(
+      membersQuery,
+      (snapshot) => {
+        const others: ClientRecord[] = [];
+        for (const docSnap of snapshot.docs) {
+          if (docSnap.id === client.id) continue;
+          others.push({
+            id: docSnap.id,
+            ...(docSnap.data() as Omit<ClientRecord, 'id'>),
+          });
+        }
+        others.sort((a, b) => a.name.localeCompare(b.name));
+        setFamilyMembers(others);
+        setLoadingMembers(false);
+      },
+      () => {
+        setFamilyMembers([]);
+        setLoadingMembers(false);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [client.familyId, client.id]);
 
   return (
     <div className="space-y-6">
@@ -72,6 +118,70 @@ export function ClientDetailsTab({ client }: ClientDetailsTabProps) {
           </div>
         </div>
       </section>
+
+      {/* Family Members Card (shown only when client belongs to a family) */}
+      {client.familyId && (
+        <section className="bg-white border border-slate-200 rounded-xl p-6 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <div className="flex items-center gap-2">
+              <Users className="h-4 w-4 text-primary" aria-hidden="true" />
+              <h2 className="text-sm font-semibold text-slate-900">Family</h2>
+            </div>
+            <div className="flex items-center gap-2 text-xs">
+              {familyName && (
+                <span className="inline-flex items-center rounded-full bg-blue-50 px-2.5 py-0.5 font-medium text-primary">
+                  {familyName}
+                </span>
+              )}
+              {client.familyRole && (
+                <span className="inline-flex items-center rounded-full bg-slate-100 px-2.5 py-0.5 font-medium text-slate-700">
+                  {client.familyRole}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="mt-4">
+            {loadingMembers ? (
+              <div className="h-12 w-full rounded-lg bg-slate-100 animate-pulse" />
+            ) : familyMembers.length === 0 ? (
+              <p className="text-sm text-slate-500">
+                No other members are linked to this family yet.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {familyMembers.map((member) => (
+                  <Link
+                    key={member.id}
+                    to={`/clients/${member.id}`}
+                    className="group flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-page/50 px-3.5 py-2.5 hover:border-primary/40 hover:bg-blue-50/40 transition-colors"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <ClientAvatar
+                        name={member.name}
+                        photoData={member.photoData}
+                        size="sm"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-slate-900 group-hover:text-primary truncate">
+                          {member.name}
+                        </div>
+                        <div className="text-xs text-slate-500 truncate">
+                          {member.familyRole || 'Family member'}
+                        </div>
+                      </div>
+                    </div>
+                    <ChevronRight
+                      className="h-4 w-4 text-slate-400 group-hover:text-primary shrink-0"
+                      aria-hidden="true"
+                    />
+                  </Link>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* Identity Card */}
       <section className="bg-white border border-slate-200 rounded-xl p-6 shadow-xs">

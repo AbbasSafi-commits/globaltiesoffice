@@ -18,6 +18,7 @@ import { ClientAvatar } from './ClientAvatar';
 import {
   CLIENT_STATUS_OPTIONS,
   ClientRecord,
+  FamilyGroupRecord,
   formatClientDate,
   formatCnicInput,
   PRESET_CLIENT_TYPES,
@@ -37,7 +38,7 @@ export type InlineEditableField =
   | 'address'
   | 'status';
 
-export type ClientColumnKey = InlineEditableField | 'logins' | 'addedDate';
+export type ClientColumnKey = InlineEditableField | 'family' | 'logins' | 'addedDate';
 
 export type MissingFilterValue = 'all' | 'logins';
 
@@ -61,6 +62,7 @@ const ALL_CLIENT_COLUMNS: ClientColumnDef[] = [
   { key: 'address', label: 'Address', minWidth: 250 },
   { key: 'status', label: 'Status', minWidth: 120 },
   { key: 'logins', label: 'Logins', minWidth: 185 },
+  { key: 'family', label: 'Family', minWidth: 185 },
   { key: 'addedDate', label: 'Added Date', minWidth: 125 },
 ];
 
@@ -72,10 +74,11 @@ const DEFAULT_HIDDEN_COLUMNS: ClientColumnKey[] = [
   'incNo',
   'taxYear',
   'address',
+  'family',
 ];
 
 const VALID_COLUMN_KEYS = new Set<ClientColumnKey>(ALL_CLIENT_COLUMNS.map((c) => c.key));
-const STORAGE_KEY_PREFIX = 'gt_clients_hidden_columns_v2:';
+const STORAGE_KEY_PREFIX = 'gt_clients_hidden_columns_v3:';
 
 function buildStorageKey(userKey?: string): string {
   const normalized = (userKey || 'default').trim().toLowerCase() || 'default';
@@ -136,6 +139,7 @@ function saveHiddenColumns(storageKey: string, hiddenCols: ClientColumnKey[]): v
 
 interface ClientTableProps {
   clients: ClientRecord[];
+  families: FamilyGroupRecord[];
   loading: boolean;
   hasMore: boolean;
   loadingMore: boolean;
@@ -146,6 +150,8 @@ interface ClientTableProps {
   onTypeFilterChange: (val: string) => void;
   statusFilter: string;
   onStatusFilterChange: (val: string) => void;
+  familyFilter: string;
+  onFamilyFilterChange: (val: string) => void;
   missingFilter: MissingFilterValue;
   onMissingFilterChange: (val: MissingFilterValue) => void;
   userKey?: string;
@@ -205,6 +211,7 @@ function getStatusBadgeClass(status?: string): string {
  */
 export function ClientTable({
   clients,
+  families,
   loading,
   hasMore,
   loadingMore,
@@ -215,6 +222,8 @@ export function ClientTable({
   onTypeFilterChange,
   statusFilter,
   onStatusFilterChange,
+  familyFilter,
+  onFamilyFilterChange,
   missingFilter,
   onMissingFilterChange,
   userKey,
@@ -361,6 +370,19 @@ export function ClientTable({
     updateHiddenColumns([...DEFAULT_HIDDEN_COLUMNS]);
   };
 
+  const familyNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const fam of families) {
+      map.set(fam.id, fam.familyName);
+    }
+    return map;
+  }, [families]);
+
+  const sortedFamilies = useMemo(
+    () => [...families].sort((a, b) => a.familyName.localeCompare(b.familyName)),
+    [families]
+  );
+
   const availableTypes = Array.from(
     new Set<string>([
       ...PRESET_CLIENT_TYPES,
@@ -378,8 +400,14 @@ export function ClientTable({
     if (statusFilter !== 'all' && client.status !== statusFilter) {
       return false;
     }
+    if (familyFilter === 'none') {
+      if ((client.familyId || '').trim()) return false;
+    } else if (familyFilter !== 'all') {
+      if (client.familyId !== familyFilter) return false;
+    }
     if (!normalizedQuery) return true;
 
+    const familyName = client.familyId ? familyNameById.get(client.familyId) || '' : '';
     const haystacks = [
       client.nameLower || client.name,
       client.fatherName,
@@ -391,6 +419,8 @@ export function ClientTable({
       client.incNo,
       client.taxYear,
       client.address,
+      familyName,
+      client.familyRole,
     ];
     return haystacks.some((field) => (field || '').toLowerCase().includes(normalizedQuery));
   });
@@ -399,6 +429,7 @@ export function ClientTable({
     normalizedQuery.length > 0 ||
     typeFilter !== 'all' ||
     statusFilter !== 'all' ||
+    familyFilter !== 'all' ||
     missingFilter !== 'all';
 
   const isEditing = (clientId: string, field: InlineEditableField) =>
@@ -1001,6 +1032,34 @@ export function ClientTable({
         );
       }
 
+      case 'family': {
+        const famName = client.familyId ? familyNameById.get(client.familyId) || '' : '';
+        const roleLabel = client.familyRole ? ` (${client.familyRole})` : '';
+        const displayText = famName ? `${famName}${roleLabel}` : '';
+        return (
+          <td
+            key={colKey}
+            title={displayText || undefined}
+            className={`px-4 py-1.5 align-middle truncate ${stickyLeftClass}`}
+          >
+            {famName ? (
+              <button
+                type="button"
+                onClick={() => onViewClick(client)}
+                className="max-w-full truncate text-left text-xs text-slate-700 hover:text-primary cursor-pointer"
+              >
+                <span className="font-medium text-slate-800">{famName}</span>
+                {client.familyRole && (
+                  <span className="text-slate-500"> · {client.familyRole}</span>
+                )}
+              </button>
+            ) : (
+              <span className="text-slate-400">—</span>
+            )}
+          </td>
+        );
+      }
+
       case 'addedDate': {
         const formattedDate = formatClientDate(client.createdAt);
         return (
@@ -1066,6 +1125,21 @@ export function ClientTable({
               {CLIENT_STATUS_OPTIONS.map((status) => (
                 <option key={status} value={status}>
                   {status}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={familyFilter}
+              onChange={(e) => onFamilyFilterChange(e.target.value)}
+              aria-label="Filter by Family"
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20 max-w-[180px]"
+            >
+              <option value="all">All Families</option>
+              <option value="none">No Family</option>
+              {sortedFamilies.map((fam) => (
+                <option key={fam.id} value={fam.id}>
+                  {fam.familyName}
                 </option>
               ))}
             </select>
@@ -1274,6 +1348,7 @@ export function ClientTable({
                 onSearchChange('');
                 onTypeFilterChange('all');
                 onStatusFilterChange('all');
+                onFamilyFilterChange('all');
                 onMissingFilterChange('all');
               }}
               className="mt-2 inline-flex items-center rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"

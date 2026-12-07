@@ -219,6 +219,16 @@ export function formatDashboardActionLabel(action: string): string {
       return 'Updated website';
     case 'deleted_website':
       return 'Deleted website';
+    case 'created_family':
+      return 'Created family';
+    case 'renamed_family':
+      return 'Renamed family';
+    case 'deleted_family':
+      return 'Deleted family';
+    case 'linked_family':
+      return 'Linked to family';
+    case 'unlinked_family':
+      return 'Removed from family';
     default:
       return action.replace(/_/g, ' ');
   }

@@ -27,7 +27,7 @@ const ALLOWED_MIME_TYPES = new Set([
   'application/pdf',
 ]);
 
-function decodeRequiredHeader(rawHeader) {
+function decodeHeaderValue(rawHeader) {
   if (!rawHeader || Array.isArray(rawHeader)) {
     return { valid: false, value: '' };
   }
@@ -125,18 +125,37 @@ export default async function handler(req, res) {
     return;
   }
 
-  const clientNameHeader = decodeRequiredHeader(req.headers['x-client-name']);
+  const clientNameHeader = decodeHeaderValue(req.headers['x-client-name']);
   const sanitizedClientName = sanitizeDriveName(clientNameHeader.value);
   if (!clientNameHeader.valid || !sanitizedClientName) {
     sendJson(res, 400, { error: 'Invalid or missing client name.' });
     return;
   }
 
-  const categoryHeader = decodeRequiredHeader(req.headers['x-category']);
+  const categoryHeader = decodeHeaderValue(req.headers['x-category']);
   const sanitizedCategory = sanitizeDriveName(categoryHeader.value);
   if (!categoryHeader.valid || !sanitizedCategory) {
     sendJson(res, 400, { error: 'Invalid or missing document category.' });
     return;
+  }
+
+  // Optional family group headers
+  const rawFamilyId = req.headers['x-family-id'];
+  const familyId =
+    rawFamilyId && !Array.isArray(rawFamilyId) ? String(rawFamilyId).trim() : '';
+  let sanitizedFamilyName = '';
+
+  if (familyId) {
+    if (!isValidFirestoreId(familyId)) {
+      sendJson(res, 400, { error: 'Invalid family identifier.' });
+      return;
+    }
+    const familyNameHeader = decodeHeaderValue(req.headers['x-family-name']);
+    sanitizedFamilyName = sanitizeDriveName(familyNameHeader.value);
+    if (!familyNameHeader.valid || !sanitizedFamilyName) {
+      sendJson(res, 400, { error: 'Invalid or missing family name.' });
+      return;
+    }
   }
 
   const declaredLength = Number(req.headers['content-length']);
@@ -176,7 +195,9 @@ export default async function handler(req, res) {
       const folderId = await getCategoryFolderId(
         clientId,
         sanitizedClientName,
-        sanitizedCategory
+        sanitizedCategory,
+        familyId,
+        sanitizedFamilyName
       );
 
       return runWithFolderLock(folderId, async () => {

@@ -21,9 +21,12 @@ import {
   CLIENT_STATUS_OPTIONS,
   ClientRecord,
   ClientStatus,
+  FAMILY_ROLE_OPTIONS,
+  FamilyGroupRecord,
   formatCnicInput,
   logClientActivity,
 } from './clientTypes';
+import { syncFamilyMemberCount } from './familyUtils';
 
 export type ImportFieldKey =
   | 'ignore'
@@ -41,6 +44,8 @@ export type ImportFieldKey =
   | 'address'
   | 'status'
   | 'notes'
+  | 'familyName'
+  | 'familyRole'
   | 'loginDepartment'
   | 'loginLink'
   | 'loginId'
@@ -70,6 +75,8 @@ export const IMPORT_FIELD_OPTIONS: ImportFieldOption[] = [
   { key: 'taxYear', label: 'Tax Year', group: 'client' },
   { key: 'address', label: 'Address', group: 'client' },
   { key: 'status', label: 'Status', group: 'client' },
+  { key: 'familyName', label: 'Family', group: 'client' },
+  { key: 'familyRole', label: 'Relation (Family Role)', group: 'client' },
   { key: 'notes', label: 'Notes', group: 'client' },
   { key: 'loginDepartment', label: 'Login Department / Portal', group: 'login' },
   { key: 'loginLink', label: 'Login Link (URL)', group: 'login' },
@@ -109,6 +116,12 @@ export interface ExistingClientMatchSnapshot {
   normName: string;
 }
 
+export interface ExistingFamilyMatchSnapshot {
+  id: string;
+  familyName: string;
+  normName: string;
+}
+
 export interface PreparedLoginDraft {
   departmentName: string;
   websiteUrl: string;
@@ -136,8 +149,11 @@ export interface PlannedImportRow {
     taxYear: string;
     address: string;
     status: ClientStatus;
+    familyName: string;
+    familyRole: string;
     notes: string;
   };
+  resolvedExistingFamilyId?: string;
   updatePatch?: Record<string, unknown>;
   previousValues?: Record<string, unknown>;
   loginDraft: PreparedLoginDraft | null;
@@ -150,12 +166,15 @@ export interface ImportExecutionPlan {
   updateCount: number;
   skipDuplicateCount: number;
   loginCount: number;
+  newFamilyCount: number;
 }
 
 export interface ImportRollbackRecord {
   importBatchId: string;
   createdClientIds: string[];
   createdLoginIds: string[];
+  createdFamilyIds: string[];
+  affectedFamilyIds: string[];
   updatedClients: Array<{
     clientId: string;
     previousValues: Record<string, unknown>;
@@ -233,6 +252,14 @@ const HEADER_ALIAS_MAP: Record<string, Exclude<ImportFieldKey, 'ignore' | 'addTo
 
   // Status
   status: 'status',
+
+  // Family & Relation
+  family: 'familyName',
+  familyname: 'familyName',
+  familygroup: 'familyName',
+  relation: 'familyRole',
+  familyrole: 'familyRole',
+  relationship: 'familyRole',
 
   // Notes
   notes: 'notes',
@@ -497,6 +524,14 @@ function normalizeStatusValue(rawStatus: string): ClientStatus {
   return found || 'Active';
 }
 
+function normalizeFamilyRoleValue(rawRole: string): string {
+  const clean = rawRole.trim().slice(0, 40);
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  const matched = FAMILY_ROLE_OPTIONS.find((opt) => opt.toLowerCase() === lower);
+  return matched || clean;
+}
+
 function normalizeImportedCnic(rawCnic: string): string {
   const clean = rawCnic.trim();
   if (!clean) return '';
@@ -553,19 +588,60 @@ export async function fetchExistingClientsForDuplicateCheck(): Promise<
 }
 
 /**
+ * Fetches existing familyGroups so imported rows sharing a Family name link to the existing group.
+ */
+export async function fetchExistingFamiliesForImport(): Promise<
+  ExistingFamilyMatchSnapshot[]
+> {
+  try {
+    const snap = await getDocs(collection(db, 'familyGroups'));
+    return snap.docs
+      .map((docSnap) => {
+        const data = docSnap.data() as Omit<FamilyGroupRecord, 'id'>;
+        const familyName = String(data.familyName || '').trim();
+        return {
+          id: docSnap.id,
+          familyName,
+          normName: normalizeNameForMatch(familyName),
+        };
+      })
+      .filter((f) => Boolean(f.normName));
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Builds the strict 1-row = 1-client import plan:
  * - Never merges or groups rows inside the Excel sheet
  * - Skips only fully empty rows or rows without a Name (recording row numbers)
  * - Duplicate match against existing Firestore clients requires CNIC match OR (Mobile AND Name) match
+ * - Links rows sharing identical Family text into the same familyGroups document
  */
 export function buildImportPlan(params: {
   columns: ParsedSheetColumn[];
   rows: ParsedSheetRow[];
   existingClients: ExistingClientMatchSnapshot[];
+  existingFamilies?: ExistingFamilyMatchSnapshot[];
   duplicateMode: DuplicateHandlingMode;
   canAddLogins: boolean;
 }): ImportExecutionPlan {
-  const { columns, rows, existingClients, duplicateMode, canAddLogins } = params;
+  const {
+    columns,
+    rows,
+    existingClients,
+    existingFamilies = [],
+    duplicateMode,
+    canAddLogins,
+  } = params;
+
+  const familyByNormName = new Map<string, ExistingFamilyMatchSnapshot>();
+  for (const fam of existingFamilies) {
+    if (fam.normName && !familyByNormName.has(fam.normName)) {
+      familyByNormName.set(fam.normName, fam);
+    }
+  }
+  const pendingNewFamilyNormNames = new Set<string>();
 
   const byCnic = new Map<string, ExistingClientMatchSnapshot>();
   const byMobileAndName = new Map<string, ExistingClientMatchSnapshot>();
@@ -636,7 +712,16 @@ export function buildImportPlan(params: {
     const cleanMobile = (mapped.mobile || '').trim().slice(0, 30);
     const cleanEmail = (mapped.email || '').trim().toLowerCase().slice(0, 254);
     const cleanPassport = (mapped.passportNumber || '').trim().toUpperCase().slice(0, 40);
+    const cleanFamilyName = (mapped.familyName || '').trim().slice(0, 100);
+    const cleanFamilyRole = cleanFamilyName
+      ? normalizeFamilyRoleValue(mapped.familyRole || '')
+      : '';
     const cleanNotes = noteLines.join('\n').slice(0, 2000);
+
+    const normFamilyKey = cleanFamilyName ? normalizeNameForMatch(cleanFamilyName) : '';
+    const existingFamilyMatch = normFamilyKey
+      ? familyByNormName.get(normFamilyKey)
+      : undefined;
 
     const clientFields = {
       name: cleanName,
@@ -652,6 +737,8 @@ export function buildImportPlan(params: {
       taxYear: (mapped.taxYear || '').trim().slice(0, 30),
       address: (mapped.address || '').trim().slice(0, 500),
       status: normalizeStatusValue(mapped.status || ''),
+      familyName: existingFamilyMatch ? existingFamilyMatch.familyName : cleanFamilyName,
+      familyRole: cleanFamilyRole,
       notes: cleanNotes,
     };
 
@@ -722,7 +809,7 @@ export function buildImportPlan(params: {
       const existingData = matchedClient.data;
 
       const fillIfEmpty = (
-        key: keyof typeof clientFields,
+        key: keyof ClientRecord & keyof typeof clientFields,
         value: string
       ) => {
         const current = String(existingData[key] ?? '').trim();
@@ -743,6 +830,17 @@ export function buildImportPlan(params: {
       fillIfEmpty('taxYear', clientFields.taxYear);
       fillIfEmpty('address', clientFields.address);
       fillIfEmpty('notes', clientFields.notes);
+
+      const wantsFamilyLink =
+        !String(existingData.familyId || '').trim() && Boolean(clientFields.familyName);
+      if (wantsFamilyLink) {
+        previousValues.familyId = '';
+        previousValues.familyRole = existingData.familyRole ?? '';
+        patch.familyRole = clientFields.familyRole;
+        if (normFamilyKey && !existingFamilyMatch) {
+          pendingNewFamilyNormNames.add(normFamilyKey);
+        }
+      }
 
       if (loginDraft) {
         const prevCount =
@@ -765,7 +863,7 @@ export function buildImportPlan(params: {
         patch.loginDepartments = nextDepts;
       }
 
-      if (Object.keys(patch).length === 0 && !loginDraft) {
+      if (Object.keys(patch).length === 0 && !wantsFamilyLink && !loginDraft) {
         skipDuplicateCount += 1;
         plannedRows.push({
           rowNumber: row.rowNumber,
@@ -787,6 +885,7 @@ export function buildImportPlan(params: {
         reason: duplicateReason,
         matchedClient,
         clientFields,
+        resolvedExistingFamilyId: wantsFamilyLink ? existingFamilyMatch?.id : undefined,
         updatePatch: patch,
         previousValues,
         loginDraft,
@@ -797,11 +896,15 @@ export function buildImportPlan(params: {
     // Default / Create anyway -> create a separate client profile (+ optional login)
     createCount += 1;
     if (loginDraft) loginCount += 1;
+    if (normFamilyKey && !existingFamilyMatch) {
+      pendingNewFamilyNormNames.add(normFamilyKey);
+    }
 
     plannedRows.push({
       rowNumber: row.rowNumber,
       action: 'create',
       clientFields,
+      resolvedExistingFamilyId: existingFamilyMatch?.id,
       loginDraft,
     });
   }
@@ -813,6 +916,7 @@ export function buildImportPlan(params: {
     updateCount,
     skipDuplicateCount,
     loginCount,
+    newFamilyCount: pendingNewFamilyNormNames.size,
   };
 }
 
@@ -834,10 +938,30 @@ export async function executeClientImportBatch(params: {
   const activeRows = plan.plannedRows.filter((r) => r.action !== 'skip');
   const createdClientIds: string[] = [];
   const createdLoginIds: string[] = [];
+  const createdFamilyIds: string[] = [];
+  const affectedFamilyIds = new Set<string>();
   const updatedClients: Array<{
     clientId: string;
     previousValues: Record<string, unknown>;
   }> = [];
+
+  // Map normalized family name -> familyId (existing or newly generated)
+  const resolvedFamilyIdByNorm = new Map<string, string>();
+  const newFamiliesToCreate: Array<{ id: string; familyName: string }> = [];
+
+  for (const row of activeRows) {
+    const famName = row.clientFields.familyName.trim();
+    if (!famName) continue;
+    const normFam = normalizeNameForMatch(famName);
+    if (row.resolvedExistingFamilyId) {
+      resolvedFamilyIdByNorm.set(normFam, row.resolvedExistingFamilyId);
+    } else if (!resolvedFamilyIdByNorm.has(normFam)) {
+      const famRef = doc(collection(db, 'familyGroups'));
+      resolvedFamilyIdByNorm.set(normFam, famRef.id);
+      newFamiliesToCreate.push({ id: famRef.id, familyName: famName });
+      createdFamilyIds.push(famRef.id);
+    }
+  }
 
   let batch = writeBatch(db);
   let opsInBatch = 0;
@@ -849,8 +973,30 @@ export async function executeClientImportBatch(params: {
     opsInBatch = 0;
   };
 
+  // Create any new familyGroups documents first
+  for (const fam of newFamiliesToCreate) {
+    if (opsInBatch + 1 > MAX_BATCH_OPERATIONS) {
+      await flushBatch();
+    }
+    batch.set(doc(db, 'familyGroups', fam.id), {
+      familyName: fam.familyName,
+      memberCount: 0,
+      importBatchId,
+      createdAt: serverTimestamp(),
+      createdBy: emailLower,
+      updatedAt: serverTimestamp(),
+      updatedBy: emailLower,
+    });
+    opsInBatch += 1;
+  }
+
   for (let idx = 0; idx < activeRows.length; idx += 1) {
     const row = activeRows[idx];
+    const famName = row.clientFields.familyName.trim();
+    const assignedFamilyId = famName
+      ? resolvedFamilyIdByNorm.get(normalizeNameForMatch(famName)) || ''
+      : '';
+
     const opsNeeded =
       (row.action === 'create' || (row.action === 'update' && row.updatePatch) ? 1 : 0) +
       (row.loginDraft ? 1 : 0);
@@ -867,6 +1013,9 @@ export async function executeClientImportBatch(params: {
       const clientRef = doc(collection(db, 'clients'));
       targetClientId = clientRef.id;
       createdClientIds.push(targetClientId);
+      if (assignedFamilyId) {
+        affectedFamilyIds.add(assignedFamilyId);
+      }
 
       batch.set(clientRef, {
         name: row.clientFields.name,
@@ -890,6 +1039,8 @@ export async function executeClientImportBatch(params: {
         photoData: '',
         clientType: row.clientFields.clientType,
         status: row.clientFields.status,
+        familyId: assignedFamilyId,
+        familyRole: assignedFamilyId ? row.clientFields.familyRole : '',
         notes: row.clientFields.notes,
         loginCount: row.loginDraft ? 1 : 0,
         loginDepartments: row.loginDraft ? [row.loginDraft.departmentName] : [],
@@ -902,9 +1053,18 @@ export async function executeClientImportBatch(params: {
       opsInBatch += 1;
     } else if (row.action === 'update' && row.matchedClient) {
       targetClientId = row.matchedClient.id;
-      if (row.updatePatch && Object.keys(row.updatePatch).length > 0) {
+      const patchToWrite: Record<string, unknown> = { ...(row.updatePatch || {}) };
+      if (
+        !String(row.matchedClient.data.familyId || '').trim() &&
+        assignedFamilyId
+      ) {
+        patchToWrite.familyId = assignedFamilyId;
+        patchToWrite.familyRole = row.clientFields.familyRole;
+        affectedFamilyIds.add(assignedFamilyId);
+      }
+      if (Object.keys(patchToWrite).length > 0) {
         batch.update(doc(db, 'clients', targetClientId), {
-          ...row.updatePatch,
+          ...patchToWrite,
           updatedAt: serverTimestamp(),
           updatedBy: emailLower,
         });
@@ -942,25 +1102,38 @@ export async function executeClientImportBatch(params: {
   await flushBatch();
   onProgress?.(activeRows.length, activeRows.length);
 
+  // Sync memberCount on every created or touched family group
+  const affectedFamilyIdList = Array.from(affectedFamilyIds);
+  if (affectedFamilyIdList.length > 0) {
+    await Promise.all(
+      affectedFamilyIdList.map((famId) =>
+        syncFamilyMemberCount(famId, emailLower).catch(() => undefined)
+      )
+    );
+  }
+
   // Single audit entry for the entire import batch (never logs passwords or PINs)
   await logClientActivity({
     userEmail: emailLower,
     action: 'imported_clients',
     targetId: importBatchId,
-    details: `Imported ${plan.createCount} created, ${plan.updateCount} updated clients and ${plan.loginCount} portal logins from "${fileName}" (batch ${importBatchId})`,
+    details: `Imported ${plan.createCount} created, ${plan.updateCount} updated clients, ${plan.loginCount} portal logins, and ${createdFamilyIds.length} family groups from "${fileName}" (batch ${importBatchId})`,
   });
 
   return {
     importBatchId,
     createdClientIds,
     createdLoginIds,
+    createdFamilyIds,
+    affectedFamilyIds: affectedFamilyIdList,
     updatedClients,
   };
 }
 
 /**
- * Reverts an Excel import batch by deleting all created portalLogins & clients
- * and restoring previous values on any updated clients in batches < 400 operations.
+ * Reverts an Excel import batch by deleting all created portalLogins, clients,
+ * and created familyGroups, restoring previous values on updated clients, and
+ * re-syncing memberCount on pre-existing families.
  */
 export async function undoClientImportBatch(params: {
   rollback: ImportRollbackRecord;
@@ -992,6 +1165,12 @@ export async function undoClientImportBatch(params: {
     opsInBatch += 1;
   }
 
+  for (const famId of rollback.createdFamilyIds || []) {
+    await commitIfFull();
+    batch.delete(doc(db, 'familyGroups', famId));
+    opsInBatch += 1;
+  }
+
   for (const entry of rollback.updatedClients) {
     if (Object.keys(entry.previousValues).length === 0) continue;
     await commitIfFull();
@@ -1005,6 +1184,18 @@ export async function undoClientImportBatch(params: {
 
   if (opsInBatch > 0) {
     await batch.commit();
+  }
+
+  const createdFamilySet = new Set(rollback.createdFamilyIds || []);
+  const remainingAffectedFamilies = (rollback.affectedFamilyIds || []).filter(
+    (famId) => !createdFamilySet.has(famId)
+  );
+  if (remainingAffectedFamilies.length > 0) {
+    await Promise.all(
+      remainingAffectedFamilies.map((famId) =>
+        syncFamilyMemberCount(famId, emailLower).catch(() => undefined)
+      )
+    );
   }
 
   await logClientActivity({

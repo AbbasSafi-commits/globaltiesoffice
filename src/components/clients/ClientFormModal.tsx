@@ -1,13 +1,15 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Camera, Trash2, X } from 'lucide-react';
 import {
   addDoc,
   collection,
   doc,
   getDoc,
+  onSnapshot,
   serverTimestamp,
   updateDoc,
 } from 'firebase/firestore';
+import { useAuth } from '../../context/AuthContext';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { ClientAvatar } from './ClientAvatar';
 import {
@@ -16,14 +18,24 @@ import {
   ClientRecord,
   ClientStatus,
   CNIC_REGEX,
+  FamilyGroupRecord,
   formatCnicInput,
   logClientActivity,
   PRESET_CLIENT_TYPES,
   processClientPhoto,
 } from './clientTypes';
+import { DeleteFamilyModal, RenameFamilyModal } from './FamilyManageModals';
+import { FamilyPicker } from './FamilyPicker';
+import {
+  applyClientFamilyChange,
+  createFamilyGroup,
+  deleteFamilyGroup,
+  renameFamilyGroup,
+} from './familyUtils';
 
 interface ClientFormModalProps {
   existingClient?: ClientRecord | null;
+  families?: FamilyGroupRecord[];
   currentUserEmail: string;
   onClose: () => void;
   onSuccess: (message: string) => void;
@@ -54,11 +66,15 @@ function resolveInitialTypeState(clientType?: string): {
  */
 export function ClientFormModal({
   existingClient,
+  families: passedFamilies,
   currentUserEmail,
   onClose,
   onSuccess,
   onError,
 }: ClientFormModalProps) {
+  const { can } = useAuth();
+  const canMoveDriveFolder = can('documents', 'add');
+
   const isEditMode = Boolean(existingClient);
   const initialType = resolveInitialTypeState(existingClient?.clientType);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
@@ -92,16 +108,55 @@ export function ClientFormModal({
   );
   const [taxFilingDate, setTaxFilingDate] = useState(existingClient?.taxFilingDate || '');
 
-  // 3. Client Type & Status
+  // 3. Client Type, Status & Family
   const [typeDropdown, setTypeDropdown] = useState(initialType.dropdown);
   const [customType, setCustomType] = useState(initialType.custom);
   const [status, setStatus] = useState<ClientStatus>(existingClient?.status || 'Active');
+  const [familyId, setFamilyId] = useState(existingClient?.familyId || '');
+  const [familyRole, setFamilyRole] = useState(existingClient?.familyRole || '');
+  const [localFamilies, setLocalFamilies] = useState<FamilyGroupRecord[]>(
+    passedFamilies || []
+  );
+  const [renamingFamily, setRenamingFamily] = useState<FamilyGroupRecord | null>(null);
+  const [deletingFamily, setDeletingFamily] = useState<FamilyGroupRecord | null>(null);
 
   // 4. Notes
   const [notes, setNotes] = useState(existingClient?.notes || '');
 
   const [validationError, setValidationError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (passedFamilies) {
+      setLocalFamilies(passedFamilies);
+      return;
+    }
+    const unsubscribe = onSnapshot(
+      collection(db, 'familyGroups'),
+      (snapshot) => {
+        const list: FamilyGroupRecord[] = snapshot.docs.map((docSnap) => ({
+          id: docSnap.id,
+          ...(docSnap.data() as Omit<FamilyGroupRecord, 'id'>),
+        }));
+        setLocalFamilies(list);
+      },
+      () => {
+        // Non-blocking if familyGroups rules are not yet deployed
+      }
+    );
+    return () => unsubscribe();
+  }, [passedFamilies]);
+
+  const handleCreateFamilyInForm = async (newName: string): Promise<FamilyGroupRecord> => {
+    const created = await createFamilyGroup({
+      familyName: newName,
+      currentUserEmail,
+    });
+    setLocalFamilies((prev) =>
+      prev.some((f) => f.id === created.id) ? prev : [...prev, created]
+    );
+    return created;
+  };
 
   const handlePhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -176,6 +231,9 @@ export function ClientFormModal({
     setValidationError(null);
     setSubmitting(true);
 
+    const cleanFamilyId = familyId.trim();
+    const cleanFamilyRole = cleanFamilyId ? familyRole.trim() : '';
+
     const payloadBase = {
       name: cleanName,
       nameLower: cleanName.toLowerCase(),
@@ -198,6 +256,8 @@ export function ClientFormModal({
       photoData,
       clientType: resolvedClientType,
       status,
+      familyId: cleanFamilyId,
+      familyRole: cleanFamilyRole,
       notes: cleanNotes,
       updatedAt: serverTimestamp(),
       updatedBy: currentUserEmail.toLowerCase(),
@@ -237,7 +297,34 @@ export function ClientFormModal({
             : `Updated client "${cleanName}"`,
         });
 
-        onSuccess(`Client "${cleanName}" updated successfully.`);
+        const oldFamilyId = (existingClient.familyId || '').trim();
+        const oldFamilyName =
+          localFamilies.find((f) => f.id === oldFamilyId)?.familyName || '';
+        const nextFamilyName =
+          localFamilies.find((f) => f.id === cleanFamilyId)?.familyName || '';
+
+        let toastSuffix = '';
+        if (oldFamilyId !== cleanFamilyId) {
+          const outcome = await applyClientFamilyChange({
+            clientId: existingClient.id,
+            clientName: cleanName,
+            oldFamilyId,
+            oldFamilyName,
+            nextFamilyId: cleanFamilyId,
+            nextFamilyName,
+            nextFamilyRole: cleanFamilyRole,
+            currentUserEmail,
+            canMoveDriveFolder,
+            skipClientDocUpdate: true,
+          });
+          if (outcome.driveStatus === 'moved' && outcome.driveMessage) {
+            toastSuffix = ` ${outcome.driveMessage}`;
+          } else if (outcome.driveStatus === 'failed' && outcome.driveMessage) {
+            onError(`Client updated, but Drive folder move failed: ${outcome.driveMessage}`);
+          }
+        }
+
+        onSuccess(`Client "${cleanName}" updated successfully.${toastSuffix}`);
       } else {
         let createdId = '';
         try {
@@ -261,6 +348,23 @@ export function ClientFormModal({
             ? `Added client "${cleanName}" (${resolvedClientType})`
             : `Added client "${cleanName}"`,
         });
+
+        if (cleanFamilyId) {
+          const nextFamilyName =
+            localFamilies.find((f) => f.id === cleanFamilyId)?.familyName || '';
+          await applyClientFamilyChange({
+            clientId: createdId,
+            clientName: cleanName,
+            oldFamilyId: '',
+            oldFamilyName: '',
+            nextFamilyId: cleanFamilyId,
+            nextFamilyName,
+            nextFamilyRole: cleanFamilyRole,
+            currentUserEmail,
+            canMoveDriveFolder: false,
+            skipClientDocUpdate: true,
+          });
+        }
 
         onSuccess(`Client "${cleanName}" added successfully.`);
       }
@@ -746,6 +850,27 @@ export function ClientFormModal({
                     />
                   </div>
                 )}
+
+                <div className="sm:col-span-2 pt-2 border-t border-slate-100">
+                  <FamilyPicker
+                    families={localFamilies}
+                    selectedFamilyId={familyId}
+                    selectedRole={familyRole}
+                    suggestedSourceFatherName={fatherName}
+                    suggestedSourceClientName={name}
+                    disabled={submitting}
+                    onChange={(nextId, nextRole) => {
+                      setFamilyId(nextId);
+                      setFamilyRole(nextRole);
+                    }}
+                    onCreateFamily={handleCreateFamilyInForm}
+                    onRequestRenameFamily={(fam) => setRenamingFamily(fam)}
+                    onRequestDeleteFamily={(fam) => setDeletingFamily(fam)}
+                  />
+                  <p className="mt-1.5 text-[11px] text-slate-500">
+                    Optional. Related family members share one parent folder in Google Drive.
+                  </p>
+                </div>
               </div>
             </section>
 
@@ -792,6 +917,52 @@ export function ClientFormModal({
           </div>
         </form>
       </div>
+
+      {renamingFamily && (
+        <RenameFamilyModal
+          family={renamingFamily}
+          onClose={() => setRenamingFamily(null)}
+          onConfirm={async (newName) => {
+            await renameFamilyGroup({
+              familyId: renamingFamily.id,
+              oldName: renamingFamily.familyName,
+              newName,
+              currentUserEmail,
+            });
+            setLocalFamilies((prev) =>
+              prev.map((f) =>
+                f.id === renamingFamily.id ? { ...f, familyName: newName } : f
+              )
+            );
+            onSuccess(`Renamed family to "${newName}".`);
+          }}
+        />
+      )}
+
+      {deletingFamily && (
+        <DeleteFamilyModal
+          family={deletingFamily}
+          onClose={() => setDeletingFamily(null)}
+          onConfirm={async () => {
+            const result = await deleteFamilyGroup({
+              familyId: deletingFamily.id,
+              familyName: deletingFamily.familyName,
+              currentUserEmail,
+              canMoveDriveFolder,
+            });
+            if (familyId === deletingFamily.id) {
+              setFamilyId('');
+              setFamilyRole('');
+            }
+            setLocalFamilies((prev) =>
+              prev.filter((f) => f.id !== deletingFamily.id)
+            );
+            onSuccess(
+              `Deleted family "${deletingFamily.familyName}" (${result.unlinkedCount} unlinked).`
+            );
+          }}
+        />
+      )}
     </div>
   );
 }

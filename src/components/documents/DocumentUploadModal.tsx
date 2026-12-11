@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { addDoc, collection, serverTimestamp } from 'firebase/firestore';
 import { ClientRecord } from '../clients/clientTypes';
+import { useBranch } from '../../context/BranchContext';
 import { db } from '../../lib/firebase';
 import {
   deleteDriveDocumentViaApi,
@@ -69,6 +70,9 @@ export function DocumentUploadModal({
   onSuccess,
   onError,
 }: DocumentUploadModalProps) {
+  const { currentBranch } = useBranch();
+  const branchId = currentBranch?.id || '';
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cnicFrontInputRef = useRef<HTMLInputElement | null>(null);
   const cnicBackInputRef = useRef<HTMLInputElement | null>(null);
@@ -228,6 +232,7 @@ export function DocumentUploadModal({
         clientId: targetClientId,
         clientName: targetClientName,
         category: effectiveCategory,
+        branchId,
         familyId: targetFamilyId || undefined,
         familyName: targetFamilyName || undefined,
         onProgress: (pct) => {
@@ -249,6 +254,7 @@ export function DocumentUploadModal({
       let createdDocId = '';
       try {
         const createdRef = await addDoc(collection(db, 'documents'), {
+          ...(branchId ? { branchId } : {}),
           clientId: targetClientId,
           clientName: targetClientName,
           fileName: uploadResult.savedName,
@@ -282,6 +288,7 @@ export function DocumentUploadModal({
           action: 'uploaded_document',
           clientId: targetClientId,
           targetId: createdDocId,
+          branchId: branchId || undefined,
           details: `Uploaded "${uploadResult.savedName}" (${effectiveCategory}, ${formatFileSize(uploadResult.size)}) for "${targetClientName}"`,
         });
       } catch {
@@ -313,6 +320,11 @@ export function DocumentUploadModal({
   const handleStartUpload = async (e: React.FormEvent) => {
     e.preventDefault();
     setValidationError(null);
+
+    if (!branchId) {
+      setValidationError('Please select an active branch before uploading.');
+      return;
+    }
 
     if (!resolvedClient) {
       setValidationError('Please select a client for these documents.');

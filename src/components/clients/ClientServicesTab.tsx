@@ -12,6 +12,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { useAuth } from '../../context/AuthContext';
+import { useBranch } from '../../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import {
   CASE_STATUS_OPTIONS,
@@ -74,6 +75,8 @@ export function ClientServicesTab({
   onError,
 }: ClientServicesTabProps) {
   const { profile, isSuperAdmin, can } = useAuth();
+  const { currentBranch } = useBranch();
+  const branchId = currentBranch?.id || '';
   const currentUserEmail = (profile?.email || '').toLowerCase();
 
   const canAdd = can('clients', 'add');
@@ -106,20 +109,21 @@ export function ClientServicesTab({
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
-  // Subscribe to client's cases
+  // Subscribe to client's cases within the active branch (single-field query avoids composite index)
   useEffect(() => {
-    const casesQuery = query(
-      collection(db, 'cases'),
-      where('clientId', '==', clientId)
-    );
+    const casesQuery = branchId
+      ? query(collection(db, 'cases'), where('branchId', '==', branchId))
+      : query(collection(db, 'cases'), where('clientId', '==', clientId));
 
     const unsubscribe = onSnapshot(
       casesQuery,
       (snapshot) => {
-        const list: CaseRecord[] = snapshot.docs.map((docSnap) => ({
-          id: docSnap.id,
-          ...(docSnap.data() as Omit<CaseRecord, 'id'>),
-        }));
+        const list: CaseRecord[] = snapshot.docs
+          .map((docSnap) => ({
+            id: docSnap.id,
+            ...(docSnap.data() as Omit<CaseRecord, 'id'>),
+          }))
+          .filter((item) => !branchId || item.clientId === clientId);
 
         list.sort((a, b) => {
           const aTime =
@@ -147,7 +151,7 @@ export function ClientServicesTab({
     );
 
     return () => unsubscribe();
-  }, [clientId, onError]);
+  }, [clientId, branchId, onError]);
 
   // Subscribe to managed serviceDepartments; auto-seed defaults once if empty (super admin)
   useEffect(() => {
@@ -351,6 +355,7 @@ export function ClientServicesTab({
           action: 'updated_case',
           module: 'clients',
           targetId: editingCase.id,
+          branchId,
           details: `Updated service "${displayLabel}" (${status}) for client "${clientName}"`,
         });
 
@@ -360,6 +365,7 @@ export function ClientServicesTab({
         try {
           const docRef = await addDoc(collection(db, 'cases'), {
             ...payloadBase,
+            ...(branchId ? { branchId } : {}),
             createdAt: serverTimestamp(),
             createdBy: currentUserEmail,
           });
@@ -373,6 +379,7 @@ export function ClientServicesTab({
           action: 'added_case',
           module: 'clients',
           targetId: createdId,
+          branchId,
           details: `Added service "${displayLabel}" (${status}) for client "${clientName}"`,
         });
 
@@ -407,6 +414,7 @@ export function ClientServicesTab({
         action: 'deleted_case',
         module: 'clients',
         targetId: deletingCase.id,
+        branchId,
         details: `Deleted service "${label}" for client "${clientName}"`,
       });
 

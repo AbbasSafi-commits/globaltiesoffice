@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AlertCircle, CheckCircle2, Upload, X } from 'lucide-react';
-import { collection, onSnapshot } from 'firebase/firestore';
+import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { ClientRecord, FamilyGroupRecord } from '../components/clients/clientTypes';
 import { DocumentListSection } from '../components/documents/DocumentListSection';
 import { DocumentUploadModal } from '../components/documents/DocumentUploadModal';
 import { DocumentRecord } from '../components/documents/documentTypes';
 import { useAuth } from '../context/AuthContext';
+import { useBranch } from '../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 
 interface ToastState {
@@ -20,6 +21,8 @@ interface ToastState {
  */
 export function DocumentsPage() {
   const { profile, can } = useAuth();
+  const { currentBranch } = useBranch();
+  const branchId = currentBranch?.id || '';
   const currentUserEmail = (profile?.email || '').toLowerCase();
 
   const canAdd = can('documents', 'add');
@@ -44,10 +47,22 @@ export function DocumentsPage() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // Subscribe to all document metadata records
+  // Subscribe to document metadata records in the active branch
   useEffect(() => {
-    const unsubscribe = onSnapshot(
+    setDocuments([]);
+    if (!branchId) {
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
+    const docsQuery = query(
       collection(db, 'documents'),
+      where('branchId', '==', branchId)
+    );
+
+    const unsubscribe = onSnapshot(
+      docsQuery,
       (snapshot) => {
         const list: DocumentRecord[] = snapshot.docs.map((docSnap) => ({
           id: docSnap.id,
@@ -67,14 +82,21 @@ export function DocumentsPage() {
     );
 
     return () => unsubscribe();
-  }, [showToast]);
+  }, [branchId, showToast]);
 
-  // Enrich with client names and provide client selector for upload when permitted
+  // Enrich with client names in the active branch and provide client selector for upload when permitted
   useEffect(() => {
-    if (!canViewClients) return;
+    setClientsMap({});
+    setClientsList([]);
+    if (!canViewClients || !branchId) return;
+
+    const clientsQuery = query(
+      collection(db, 'clients'),
+      where('branchId', '==', branchId)
+    );
 
     const unsubscribe = onSnapshot(
-      collection(db, 'clients'),
+      clientsQuery,
       (snapshot) => {
         const map: Record<string, ClientRecord> = {};
         const list: ClientRecord[] = [];
@@ -96,13 +118,20 @@ export function DocumentsPage() {
     );
 
     return () => unsubscribe();
-  }, [canViewClients]);
+  }, [canViewClients, branchId]);
 
-  // Subscribe non-blockingly to familyGroups so Drive uploads nest inside family folders
+  // Subscribe non-blockingly to branch familyGroups so Drive uploads nest inside family folders
   useEffect(() => {
-    if (!canAdd) return;
-    const unsubscribe = onSnapshot(
+    setFamilyNamesMap({});
+    if (!canAdd || !branchId) return;
+
+    const familiesQuery = query(
       collection(db, 'familyGroups'),
+      where('branchId', '==', branchId)
+    );
+
+    const unsubscribe = onSnapshot(
+      familiesQuery,
       (snapshot) => {
         const map: Record<string, string> = {};
         for (const docSnap of snapshot.docs) {
@@ -118,7 +147,7 @@ export function DocumentsPage() {
       }
     );
     return () => unsubscribe();
-  }, [canAdd]);
+  }, [canAdd, branchId]);
 
   return (
     <div className="space-y-6">

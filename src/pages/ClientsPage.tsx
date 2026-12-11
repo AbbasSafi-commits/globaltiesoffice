@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { AlertCircle, CheckCircle2, RotateCcw, X } from 'lucide-react';
 import {
   collection,
   deleteDoc,
   doc,
   getDoc,
-  limit,
   onSnapshot,
-  orderBy,
   query,
   serverTimestamp,
   updateDoc,
@@ -41,6 +39,7 @@ import {
 } from '../components/logins/ClientLoginsPopover';
 import { recalculateAllClientLoginCounts } from '../components/logins/loginTypes';
 import { useAuth } from '../context/AuthContext';
+import { useBranch } from '../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 
 const PAGE_SIZE = 25;
@@ -83,7 +82,10 @@ function getTimestampMillis(ts?: { toDate?: () => Date } | null): number {
  */
 export function ClientsPage() {
   const { profile, isSuperAdmin, can } = useAuth();
+  const { currentBranch } = useBranch();
+  const branchId = currentBranch?.id || '';
   const navigate = useNavigate();
+  const location = useLocation();
   const currentUserEmail = (profile?.email || '').toLowerCase();
 
   const canAdd = can('clients', 'add');
@@ -142,10 +144,35 @@ export function ClientsPage() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // Subscribe non-blockingly to familyGroups for table column and Family filter dropdown
+  // Display any toast forwarded after transferring a client to another branch
   useEffect(() => {
+    const state = location.state as {
+      toast?: { type?: 'success' | 'error'; message?: string };
+    } | null;
+    const incomingToast = state?.toast;
+    if (incomingToast?.message) {
+      showToast(
+        incomingToast.type === 'error' ? 'error' : 'success',
+        incomingToast.message
+      );
+      navigate(location.pathname, { replace: true, state: null });
+    }
+  }, [location.pathname, location.state, navigate, showToast]);
+
+  useEffect(() => {
+    setLoading(true);
+    setFetchLimit(PAGE_SIZE);
+    setLoginsPopover(null);
+  }, [branchId]);
+
+  // Subscribe non-blockingly to branch familyGroups for table column and Family filter dropdown
+  useEffect(() => {
+    if (!branchId) {
+      setFamilyGroups([]);
+      return;
+    }
     const unsubscribe = onSnapshot(
-      collection(db, 'familyGroups'),
+      query(collection(db, 'familyGroups'), where('branchId', '==', branchId)),
       (snapshot) => {
         const list: FamilyGroupRecord[] = snapshot.docs.map((docSnap) => ({
           id: docSnap.id,
@@ -158,7 +185,7 @@ export function ClientsPage() {
       }
     );
     return () => unsubscribe();
-  }, []);
+  }, [branchId]);
 
   // Reset pagination when Missing or specific Family filter toggles
   const handleMissingFilterChange = (val: MissingFilterValue) => {
@@ -178,50 +205,47 @@ export function ClientsPage() {
     setFamilyFilter(val);
   };
 
-  // Subscribe to paginated client records (all newest-first, loginCount == 0, or specific familyId)
+  // Subscribe to branch clients using single-field where('branchId', '==', branchId)
+  // and apply secondary filter, newest-first sort, and pagination in memory to avoid composite indexes
   useEffect(() => {
-    const useMissingLoginsQuery = missingFilter === 'logins' && canViewLogins;
-    const useSpecificFamilyQuery =
-      !useMissingLoginsQuery && familyFilter !== 'all' && familyFilter !== 'none';
+    if (!branchId) {
+      setClients([]);
+      setHasMore(false);
+      setLoading(false);
+      return;
+    }
 
-    const clientsQuery = useMissingLoginsQuery
-      ? query(
-          collection(db, 'clients'),
-          where('loginCount', '==', 0),
-          limit(fetchLimit + 1)
-        )
-      : useSpecificFamilyQuery
-        ? query(
-            collection(db, 'clients'),
-            where('familyId', '==', familyFilter),
-            limit(fetchLimit + 1)
-          )
-        : query(
-            collection(db, 'clients'),
-            orderBy('createdAt', 'desc'),
-            limit(fetchLimit + 1)
-          );
+    const useMissingLoginsFilter = missingFilter === 'logins' && canViewLogins;
+    const useSpecificFamilyFilter =
+      !useMissingLoginsFilter && familyFilter !== 'all' && familyFilter !== 'none';
+
+    const clientsQuery = query(
+      collection(db, 'clients'),
+      where('branchId', '==', branchId)
+    );
 
     const unsubscribe = onSnapshot(
       clientsQuery,
       (snapshot) => {
-        const docs = snapshot.docs;
-        const moreAvailable = docs.length > fetchLimit;
-        const slicedDocs = moreAvailable ? docs.slice(0, fetchLimit) : docs;
-
-        const items: ClientRecord[] = slicedDocs.map((docSnap) => ({
+        let items: ClientRecord[] = snapshot.docs.map((docSnap) => ({
           id: docSnap.id,
           ...(docSnap.data() as Omit<ClientRecord, 'id'>),
         }));
 
-        // Sort filtered page newest-first in memory to avoid requiring a composite index
-        if (useMissingLoginsQuery || useSpecificFamilyQuery) {
-          items.sort(
-            (a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt)
-          );
+        if (useMissingLoginsFilter) {
+          items = items.filter((c) => (c.loginCount ?? 0) === 0);
+        } else if (useSpecificFamilyFilter) {
+          items = items.filter((c) => (c.familyId || '') === familyFilter);
         }
 
-        setClients(items);
+        items.sort(
+          (a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt)
+        );
+
+        const moreAvailable = items.length > fetchLimit;
+        const slicedItems = moreAvailable ? items.slice(0, fetchLimit) : items;
+
+        setClients(slicedItems);
         setHasMore(moreAvailable);
         setLoading(false);
         setLoadingMore(false);
@@ -238,7 +262,7 @@ export function ClientsPage() {
     );
 
     return () => unsubscribe();
-  }, [fetchLimit, missingFilter, familyFilter, canViewLogins, showToast]);
+  }, [branchId, fetchLimit, missingFilter, familyFilter, canViewLogins, showToast]);
 
   /**
    * Keeps existing businessDetails/{clientId} documents in sync when INC No or NTN changes.
@@ -370,6 +394,7 @@ export function ClientsPage() {
         userEmail: currentUserEmail,
         action: 'updated_client',
         targetId: client.id,
+        branchId,
         details: val
           ? `Updated ${FIELD_LABELS[field]} for client "${displayClientName}"`
           : `Cleared ${FIELD_LABELS[field]} for client "${displayClientName}"`,
@@ -412,6 +437,7 @@ export function ClientsPage() {
         userEmail: currentUserEmail,
         action: 'updated_client',
         targetId: client.id,
+        branchId,
         details: `Cleared ${FIELD_LABELS[field]} for client "${client.name}"`,
       });
 
@@ -429,6 +455,7 @@ export function ClientsPage() {
             userEmail: currentUserEmail,
             action: 'updated_client',
             targetId: client.id,
+            branchId,
             details: `Restored ${FIELD_LABELS[field]} for client "${client.name}"`,
           });
           showToast('success', `Restored ${FIELD_LABELS[field]} for ${client.name}.`);
@@ -441,10 +468,12 @@ export function ClientsPage() {
   };
 
   const handleRecalculateLogins = async () => {
-    if (!isSuperAdmin || recalculatingLogins) return;
+    if (!isSuperAdmin || recalculatingLogins || !branchId) return;
     setRecalculatingLogins(true);
     try {
-      const { totalClients, updatedClients } = await recalculateAllClientLoginCounts();
+      const { totalClients, updatedClients } = await recalculateAllClientLoginCounts(
+        branchId
+      );
       showToast(
         'success',
         `Recalculated login counts (${updatedClients} of ${totalClients} clients updated).`
@@ -484,6 +513,7 @@ export function ClientsPage() {
         userEmail: currentUserEmail,
         action: 'deleted_client',
         targetId: deletingClient.id,
+        branchId,
         details: `Deleted client "${deletingClient.name}" (${deletingClient.clientType})`,
       });
 
@@ -642,6 +672,7 @@ export function ClientsPage() {
                     await undoClientImportBatch({
                       rollback,
                       currentUserEmail,
+                      branchId,
                     });
                     showToast(
                       'success',

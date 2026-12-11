@@ -14,6 +14,7 @@ interface WebsiteFormModalProps {
   existingWebsite?: WebsiteRecord | null;
   defaultSortOrder: number;
   currentUserEmail: string;
+  currentBranchId?: string;
   onClose: () => void;
   onSuccess: (message: string) => void;
   onError: (message: string) => void;
@@ -47,6 +48,7 @@ export function WebsiteFormModal({
   existingWebsite,
   defaultSortOrder,
   currentUserEmail,
+  currentBranchId,
   onClose,
   onSuccess,
   onError,
@@ -187,6 +189,7 @@ export function WebsiteFormModal({
             action: 'updated_website',
             websiteName: cleanName,
             targetId: existingWebsite.id,
+            branchId: currentBranchId,
             details: `Updated website "${cleanName}" (${resolvedCategory})`,
           });
         } catch {
@@ -219,6 +222,7 @@ export function WebsiteFormModal({
             action: 'added_website',
             websiteName: cleanName,
             targetId: createdId,
+            branchId: currentBranchId,
             details: `Added website "${cleanName}" (${resolvedCategory})`,
           });
         } catch {

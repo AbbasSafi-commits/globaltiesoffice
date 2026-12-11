@@ -16,6 +16,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { useAuth } from '../../context/AuthContext';
+import { useBranch } from '../../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { LedgerEntryModal } from './LedgerEntryModal';
 import { LedgerStatementModal } from './LedgerStatementModal';
@@ -47,6 +48,8 @@ export function ClientLedgerTab({
   onError,
 }: ClientLedgerTabProps) {
   const { profile, can } = useAuth();
+  const { currentBranch } = useBranch();
+  const branchId = currentBranch?.id || '';
   const currentUserEmail = (profile?.email || '').toLowerCase();
 
   const canAdd = can('ledger', 'add');
@@ -66,18 +69,27 @@ export function ClientLedgerTab({
   const [showStatementModal, setShowStatementModal] = useState(false);
 
   useEffect(() => {
+    setEntries([]);
+    if (!branchId) {
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
     const ledgerQuery = query(
       collection(db, 'ledger'),
-      where('clientId', '==', clientId)
+      where('branchId', '==', branchId)
     );
 
     const unsubscribe = onSnapshot(
       ledgerQuery,
       (snapshot) => {
-        const list: LedgerEntryRecord[] = snapshot.docs.map((docSnap) => ({
-          id: docSnap.id,
-          ...(docSnap.data() as Omit<LedgerEntryRecord, 'id'>),
-        }));
+        const list: LedgerEntryRecord[] = snapshot.docs
+          .map((docSnap) => ({
+            id: docSnap.id,
+            ...(docSnap.data() as Omit<LedgerEntryRecord, 'id'>),
+          }))
+          .filter((entry) => entry.clientId === clientId);
         setEntries(list);
         setLoading(false);
       },
@@ -92,7 +104,7 @@ export function ClientLedgerTab({
     );
 
     return () => unsubscribe();
-  }, [clientId, onError]);
+  }, [clientId, branchId, onError]);
 
   const statement = computeLedgerStatement(entries, fromDate, toDate);
   const allTimeStatement = computeLedgerStatement(entries, '', '');
@@ -114,6 +126,7 @@ export function ClientLedgerTab({
         action: 'deleted_ledger_entry',
         clientId,
         targetId: deletingEntry.id,
+        branchId: deletingEntry.branchId || branchId || undefined,
         details: `Deleted ${deletingEntry.type} entry (${formatPkr(deletingEntry.amount)}) - "${deletingEntry.description}" for "${clientName}"`,
       });
 

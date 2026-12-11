@@ -31,6 +31,7 @@ export const MAX_CLIENT_LOGIN_DEPARTMENTS = 5;
 
 export interface PortalLoginRecord {
   id: string;
+  branchId?: string;
   clientId: string;
   departmentName: string;
   websiteUrl: string;
@@ -89,22 +90,35 @@ export function buildClientLoginSummary(
 export async function commitPortalLoginMutation(params: {
   mode: 'add' | 'edit' | 'delete';
   clientId: string;
+  branchId?: string;
   loginId?: string;
   payload?: Record<string, unknown>;
   departmentName?: string;
   canSyncClientSummary: boolean;
 }): Promise<{ docId: string; loginCount: number; loginDepartments: string[] }> {
-  const { mode, clientId, loginId, payload, departmentName, canSyncClientSummary } = params;
+  const {
+    mode,
+    clientId,
+    branchId,
+    loginId,
+    payload,
+    departmentName,
+    canSyncClientSummary,
+  } = params;
 
-  // Read this client's logins to compute accurate summary values before batching
+  // Query by branchId (single field) when provided so no composite index is required
   const existingSnap = await getDocs(
-    query(collection(db, 'portalLogins'), where('clientId', '==', clientId))
+    branchId
+      ? query(collection(db, 'portalLogins'), where('branchId', '==', branchId))
+      : query(collection(db, 'portalLogins'), where('clientId', '==', clientId))
   );
 
-  const currentItems = existingSnap.docs.map((d) => ({
-    id: d.id,
-    departmentName: String(d.data()?.departmentName || ''),
-  }));
+  const currentItems = existingSnap.docs
+    .filter((d) => !branchId || String(d.data()?.clientId || '') === clientId)
+    .map((d) => ({
+      id: d.id,
+      departmentName: String(d.data()?.departmentName || ''),
+    }));
 
   const batch = writeBatch(db);
   let targetDocId = loginId || '';
@@ -113,14 +127,20 @@ export async function commitPortalLoginMutation(params: {
   if (mode === 'add') {
     const newRef = doc(collection(db, 'portalLogins'));
     targetDocId = newRef.id;
-    batch.set(newRef, payload || {});
+    batch.set(newRef, {
+      ...(payload || {}),
+      ...(branchId ? { branchId } : {}),
+    });
     nextItems = [
       { id: targetDocId, departmentName: (departmentName || '').trim() },
       ...currentItems,
     ];
   } else if (mode === 'edit') {
     if (!loginId) throw new Error('Missing loginId for edit.');
-    batch.update(doc(db, 'portalLogins', loginId), payload || {});
+    batch.update(doc(db, 'portalLogins', loginId), {
+      ...(payload || {}),
+      ...(branchId ? { branchId } : {}),
+    });
     nextItems = currentItems.map((item) =>
       item.id === loginId
         ? { ...item, departmentName: (departmentName || '').trim() }
@@ -152,12 +172,61 @@ function areArraysEqual(a: unknown, b: string[]): boolean {
 
 /**
  * Super-admin batch utility that recalculates loginCount and loginDepartments
- * on existing client documents in paginated chunks (10 clients per login query).
+ * on branch client documents cleanly in batches <= 380 ops without composite indexes.
  */
-export async function recalculateAllClientLoginCounts(): Promise<{
+export async function recalculateAllClientLoginCounts(branchId?: string): Promise<{
   totalClients: number;
   updatedClients: number;
 }> {
+  if (branchId) {
+    const [clientSnap, loginsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'clients'), where('branchId', '==', branchId))),
+      getDocs(query(collection(db, 'portalLogins'), where('branchId', '==', branchId))),
+    ]);
+
+    const grouped = new Map<string, Array<{ departmentName?: string }>>();
+    for (const loginDoc of loginsSnap.docs) {
+      const data = loginDoc.data();
+      const cid = String(data?.clientId || '');
+      if (!cid) continue;
+      const bucket = grouped.get(cid) || [];
+      bucket.push({ departmentName: String(data?.departmentName || '') });
+      grouped.set(cid, bucket);
+    }
+
+    let updatedClients = 0;
+    let batch = writeBatch(db);
+    let pendingWrites = 0;
+
+    for (const clientDoc of clientSnap.docs) {
+      const currentData = clientDoc.data();
+      const summary = buildClientLoginSummary(grouped.get(clientDoc.id) || []);
+      const needsUpdate =
+        currentData?.loginCount !== summary.loginCount ||
+        !areArraysEqual(currentData?.loginDepartments, summary.loginDepartments);
+
+      if (needsUpdate) {
+        batch.update(clientDoc.ref, {
+          loginCount: summary.loginCount,
+          loginDepartments: summary.loginDepartments,
+        });
+        pendingWrites += 1;
+        updatedClients += 1;
+        if (pendingWrites >= 380) {
+          await batch.commit();
+          batch = writeBatch(db);
+          pendingWrites = 0;
+        }
+      }
+    }
+
+    if (pendingWrites > 0) {
+      await batch.commit();
+    }
+
+    return { totalClients: clientSnap.docs.length, updatedClients };
+  }
+
   let totalClients = 0;
   let updatedClients = 0;
   let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
@@ -180,7 +249,6 @@ export async function recalculateAllClientLoginCounts(): Promise<{
     const writeOpsBatch = writeBatch(db);
     let pendingWrites = 0;
 
-    // Query portalLogins in Firestore "in" chunks of 10 clientIds
     for (let i = 0; i < clientSnap.docs.length; i += 10) {
       const chunkDocs = clientSnap.docs.slice(i, i + 10);
       const chunkIds = chunkDocs.map((d) => d.id);
@@ -249,6 +317,7 @@ export async function logPortalLoginActivity(params: {
   clientId: string;
   websiteName: string;
   targetId?: string;
+  branchId?: string;
   details: string;
 }): Promise<void> {
   try {
@@ -259,6 +328,7 @@ export async function logPortalLoginActivity(params: {
       clientId: params.clientId,
       websiteName: params.websiteName,
       ...(params.targetId ? { targetId: params.targetId } : {}),
+      ...(params.branchId ? { branchId: params.branchId } : {}),
       details: params.details,
       createdAt: serverTimestamp(),
     });

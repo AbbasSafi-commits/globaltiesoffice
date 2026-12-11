@@ -6,10 +6,13 @@ import {
   doc,
   getDoc,
   onSnapshot,
+  query,
   serverTimestamp,
   updateDoc,
+  where,
 } from 'firebase/firestore';
 import { useAuth } from '../../context/AuthContext';
+import { useBranch } from '../../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { ClientAvatar } from './ClientAvatar';
 import {
@@ -73,6 +76,9 @@ export function ClientFormModal({
   onError,
 }: ClientFormModalProps) {
   const { can } = useAuth();
+  const { currentBranch } = useBranch();
+  const branchId = existingClient?.branchId || currentBranch?.id || '';
+  const branchFolderName = currentBranch?.driveFolderName || '';
   const canMoveDriveFolder = can('documents', 'add');
 
   const isEditMode = Boolean(existingClient);
@@ -131,8 +137,12 @@ export function ClientFormModal({
       setLocalFamilies(passedFamilies);
       return;
     }
+    if (!branchId) {
+      setLocalFamilies([]);
+      return;
+    }
     const unsubscribe = onSnapshot(
-      collection(db, 'familyGroups'),
+      query(collection(db, 'familyGroups'), where('branchId', '==', branchId)),
       (snapshot) => {
         const list: FamilyGroupRecord[] = snapshot.docs.map((docSnap) => ({
           id: docSnap.id,
@@ -145,11 +155,12 @@ export function ClientFormModal({
       }
     );
     return () => unsubscribe();
-  }, [passedFamilies]);
+  }, [passedFamilies, branchId]);
 
   const handleCreateFamilyInForm = async (newName: string): Promise<FamilyGroupRecord> => {
     const created = await createFamilyGroup({
       familyName: newName,
+      branchId,
       currentUserEmail,
     });
     setLocalFamilies((prev) =>
@@ -292,6 +303,7 @@ export function ClientFormModal({
           userEmail: currentUserEmail,
           action: 'updated_client',
           targetId: existingClient.id,
+          branchId,
           details: resolvedClientType
             ? `Updated client "${cleanName}" (${resolvedClientType})`
             : `Updated client "${cleanName}"`,
@@ -313,6 +325,8 @@ export function ClientFormModal({
             nextFamilyId: cleanFamilyId,
             nextFamilyName,
             nextFamilyRole: cleanFamilyRole,
+            branchId,
+            branchFolderName,
             currentUserEmail,
             canMoveDriveFolder,
             skipClientDocUpdate: true,
@@ -330,6 +344,7 @@ export function ClientFormModal({
         try {
           const docRef = await addDoc(collection(db, 'clients'), {
             ...payloadBase,
+            branchId,
             loginCount: 0,
             loginDepartments: [],
             createdAt: serverTimestamp(),
@@ -344,6 +359,7 @@ export function ClientFormModal({
           userEmail: currentUserEmail,
           action: 'added_client',
           targetId: createdId,
+          branchId,
           details: resolvedClientType
             ? `Added client "${cleanName}" (${resolvedClientType})`
             : `Added client "${cleanName}"`,
@@ -360,6 +376,8 @@ export function ClientFormModal({
             nextFamilyId: cleanFamilyId,
             nextFamilyName,
             nextFamilyRole: cleanFamilyRole,
+            branchId,
+            branchFolderName,
             currentUserEmail,
             canMoveDriveFolder: false,
             skipClientDocUpdate: true,
@@ -927,6 +945,7 @@ export function ClientFormModal({
               familyId: renamingFamily.id,
               oldName: renamingFamily.familyName,
               newName,
+              branchId,
               currentUserEmail,
             });
             setLocalFamilies((prev) =>
@@ -947,6 +966,8 @@ export function ClientFormModal({
             const result = await deleteFamilyGroup({
               familyId: deletingFamily.id,
               familyName: deletingFamily.familyName,
+              branchId,
+              branchFolderName,
               currentUserEmail,
               canMoveDriveFolder,
             });

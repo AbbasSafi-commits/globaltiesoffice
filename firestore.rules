@@ -27,14 +27,54 @@ service cloud.firestore {
     }
     function isValidFamilyGroup(data) {
       return data.keys().hasAll(['familyName', 'memberCount', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy']) &&
-        data.keys().hasOnly(['familyName', 'memberCount', 'importBatchId', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy']) &&
+        data.keys().hasOnly(['familyName', 'memberCount', 'branchId', 'importBatchId', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy']) &&
         data.familyName is string && data.familyName.size() >= 1 && data.familyName.size() <= 100 &&
         data.memberCount is int && data.memberCount >= 0 && data.memberCount <= 100000 &&
         data.createdBy is string && data.createdBy.size() >= 3 && data.createdBy.size() <= 254 &&
         data.updatedBy is string && data.updatedBy.size() >= 3 && data.updatedBy.size() <= 254 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp &&
+        (!('branchId' in data) || (data.branchId is string && data.branchId.size() <= 128)) &&
         (!('importBatchId' in data) || (data.importBatchId is string && data.importBatchId.size() <= 128));
+    }
+    function isValidBranch(data) {
+      return data.keys().hasAll(['name', 'isActive', 'sortOrder', 'driveFolderName', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy']) &&
+        data.keys().hasOnly(['name', 'city', 'isActive', 'sortOrder', 'driveFolderName', 'createdAt', 'createdBy', 'updatedAt', 'updatedBy']) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        (!('city' in data) || (data.city is string && data.city.size() <= 100)) &&
+        data.isActive is bool &&
+        data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 100000 &&
+        data.driveFolderName is string && data.driveFolderName.size() >= 1 && data.driveFolderName.size() <= 80 &&
+        data.createdBy is string && data.createdBy.size() >= 3 && data.createdBy.size() <= 254 &&
+        data.updatedBy is string && data.updatedBy.size() >= 3 && data.updatedBy.size() <= 254 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Office branches
+    match /branches/{id} {
+      allow get: if isValidId(id) && (
+        isSuperAdmin() ||
+        (isActive() && myProfile().get('branches', []) is list && id in myProfile().get('branches', []))
+      );
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(id) &&
+        isValidBranch(request.resource.data) &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time &&
+        request.resource.data.createdBy == myEmail() &&
+        request.resource.data.updatedBy == myEmail() &&
+        isSuperAdmin();
+      allow update: if isValidId(id) &&
+        isValidBranch(request.resource.data) &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.createdBy == resource.data.createdBy &&
+        request.resource.data.driveFolderName == resource.data.driveFolderName &&
+        request.resource.data.updatedAt == request.time &&
+        request.resource.data.updatedBy == myEmail() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'city', 'isActive', 'sortOrder', 'updatedAt', 'updatedBy']) &&
+        isSuperAdmin();
+      allow delete: if false;
     }
 
     // Invited users list

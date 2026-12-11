@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Upload } from 'lucide-react';
 import { collection, doc, getDoc, onSnapshot, query, where } from 'firebase/firestore';
 import { useAuth } from '../../context/AuthContext';
+import { useBranch } from '../../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { DocumentListSection } from './DocumentListSection';
 import { DocumentUploadModal } from './DocumentUploadModal';
@@ -29,6 +30,8 @@ export function ClientDocumentsTab({
   onError,
 }: ClientDocumentsTabProps) {
   const { profile, can } = useAuth();
+  const { currentBranch } = useBranch();
+  const branchId = currentBranch?.id || '';
   const currentUserEmail = (profile?.email || '').toLowerCase();
 
   const canAdd = can('documents', 'add');
@@ -67,18 +70,27 @@ export function ClientDocumentsTab({
   }, [familyId, familyName]);
 
   useEffect(() => {
+    setDocuments([]);
+    if (!branchId) {
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
     const docsQuery = query(
       collection(db, 'documents'),
-      where('clientId', '==', clientId)
+      where('branchId', '==', branchId)
     );
 
     const unsubscribe = onSnapshot(
       docsQuery,
       (snapshot) => {
-        const list: DocumentRecord[] = snapshot.docs.map((docSnap) => ({
-          id: docSnap.id,
-          ...(docSnap.data() as Omit<DocumentRecord, 'id'>),
-        }));
+        const list: DocumentRecord[] = snapshot.docs
+          .map((docSnap) => ({
+            id: docSnap.id,
+            ...(docSnap.data() as Omit<DocumentRecord, 'id'>),
+          }))
+          .filter((item) => item.clientId === clientId);
         setDocuments(list);
         setLoading(false);
       },
@@ -93,7 +105,7 @@ export function ClientDocumentsTab({
     );
 
     return () => unsubscribe();
-  }, [clientId, onError]);
+  }, [clientId, branchId, onError]);
 
   return (
     <div className="space-y-4">

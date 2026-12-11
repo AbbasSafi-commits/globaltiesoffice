@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Building2, Pencil, Plus } from 'lucide-react';
 import { doc, onSnapshot, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { useAuth } from '../../context/AuthContext';
+import { useBranch } from '../../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import {
   BusinessDetailsRecord,
@@ -26,6 +27,8 @@ export function ClientBusinessTab({
   onError,
 }: ClientBusinessTabProps) {
   const { profile, can } = useAuth();
+  const { currentBranch } = useBranch();
+  const branchId = currentBranch?.id || '';
   const currentUserEmail = (profile?.email || '').toLowerCase();
 
   const canAdd = can('business_details', 'add');
@@ -98,6 +101,7 @@ export function ClientBusinessTab({
       if (record) {
         try {
           await updateDoc(docRef, {
+            ...(branchId ? { branchId } : {}),
             businessName: cleanName,
             businessCategory: cleanCategory,
             incNo: cleanIncNo,
@@ -114,6 +118,7 @@ export function ClientBusinessTab({
           action: 'updated_business_details',
           module: 'business_details',
           targetId: clientId,
+          branchId,
           details: `Updated business details "${cleanName}" for client "${clientName}"`,
         });
 
@@ -121,6 +126,7 @@ export function ClientBusinessTab({
       } else {
         try {
           await setDoc(docRef, {
+            ...(branchId ? { branchId } : {}),
             clientId,
             businessName: cleanName,
             businessCategory: cleanCategory,
@@ -140,6 +146,7 @@ export function ClientBusinessTab({
           action: 'added_business_details',
           module: 'business_details',
           targetId: clientId,
+          branchId,
           details: `Added business details "${cleanName}" for client "${clientName}"`,
         });
 

@@ -85,6 +85,10 @@
           "type": "boolean",
           "description": "Whether the staff account is currently authorized to sign in."
         },
+        "branches": {
+          "type": "array",
+          "description": "List of branch IDs the staff member can access."
+        },
         "permissions": {
           "type": "object",
           "$ref": "PermissionsMap",
@@ -118,6 +122,7 @@
       "description": "Office client personal, identity, classification, and status record.",
       "type": "object",
       "properties": {
+        "branchId": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "minLength": 1, "maxLength": 120 },
         "nameLower": { "type": "string", "minLength": 1, "maxLength": 120 },
         "fatherName": { "type": "string", "maxLength": 120 },
@@ -148,6 +153,7 @@
       "description": "Shared family group linking related client profiles into one Google Drive folder.",
       "type": "object",
       "properties": {
+        "branchId": { "type": "string", "maxLength": 128 },
         "familyName": { "type": "string", "minLength": 1, "maxLength": 100 },
         "memberCount": { "type": "number" },
         "importBatchId": { "type": "string", "maxLength": 128 },
@@ -163,6 +169,7 @@
       "description": "Business registration metadata for a client, keyed by clientId.",
       "type": "object",
       "properties": {
+        "branchId": { "type": "string", "maxLength": 128 },
         "clientId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "businessName": { "type": "string", "minLength": 1, "maxLength": 160 },
         "businessCategory": { "type": "string", "maxLength": 120 },
@@ -180,6 +187,7 @@
       "description": "Individual service case belonging to a client.",
       "type": "object",
       "properties": {
+        "branchId": { "type": "string", "maxLength": 128 },
         "clientId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "serviceName": { "type": "string", "minLength": 1, "maxLength": 160 },
         "status": {
@@ -203,6 +211,7 @@
       "description": "Portal login credential record belonging to a client.",
       "type": "object",
       "properties": {
+        "branchId": { "type": "string", "maxLength": 128 },
         "clientId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "departmentName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "websiteUrl": { "type": "string", "maxLength": 500 },
@@ -222,6 +231,7 @@
       "description": "Financial ledger debit or credit entry belonging to a client.",
       "type": "object",
       "properties": {
+        "branchId": { "type": "string", "maxLength": 128 },
         "clientId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "clientName": { "type": "string", "minLength": 1, "maxLength": 160 },
         "date": { "type": "string", "minLength": 1, "maxLength": 20 },
@@ -245,6 +255,7 @@
       "description": "Uploaded client document metadata stored in Firestore without permanent public download URLs.",
       "type": "object",
       "properties": {
+        "branchId": { "type": "string", "maxLength": 128 },
         "clientId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "clientName": { "type": "string", "maxLength": 160 },
         "fileName": { "type": "string", "minLength": 1, "maxLength": 260 },
@@ -284,6 +295,7 @@
         "targetEmail": { "type": "string", "format": "email" },
         "targetId": { "type": "string" },
         "clientId": { "type": "string" },
+        "branchId": { "type": "string" },
         "websiteName": { "type": "string" },
         "details": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" }
@@ -306,9 +318,30 @@
         "updatedBy": { "type": "string", "format": "email" }
       },
       "required": ["name", "url", "category", "createdAt", "createdBy"]
+    },
+    "Branch": {
+      "title": "Branch",
+      "description": "Office branch configuration and immutable Google Drive root folder mapping.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "city": { "type": "string", "maxLength": 100 },
+        "isActive": { "type": "boolean" },
+        "sortOrder": { "type": "number" },
+        "driveFolderName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "format": "email" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "format": "email" }
+      },
+      "required": ["name", "isActive", "sortOrder", "driveFolderName", "createdAt", "createdBy", "updatedAt", "updatedBy"]
     }
   },
   "firestore": {
+    "/branches/{id}": {
+      "schema": { "$ref": "Branch" },
+      "description": "Stores Global Ties office branches and their immutable Google Drive folder names."
+    },
     "/profiles/{email}": {
       "schema": { "$ref": "StaffProfile" },
       "description": "Stores authorized staff profiles, roles, active flags, and module permissions keyed by lowercase email."

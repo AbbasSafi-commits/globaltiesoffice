@@ -176,9 +176,45 @@ function extractBearerToken(req) {
 }
 
 /**
+ * Reads a single Firestore document via REST API using the caller's Firebase ID token,
+ * so Firestore security rules apply to the read.
+ */
+export async function readFirestoreDocWithToken({
+  projectId,
+  databaseId,
+  collectionName,
+  docId,
+  token,
+}) {
+  const url = `${getFirestoreDocumentsBaseUrl(
+    projectId,
+    databaseId
+  )}/${collectionName}/${encodeURIComponent(docId)}`;
+
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+
+  if (!res.ok) {
+    return { ok: false, status: res.status, data: null };
+  }
+
+  const payload = await res.json();
+  return {
+    ok: true,
+    status: res.status,
+    data: decodeFirestoreFields(payload?.fields),
+  };
+}
+
+/**
  * Verifies the caller's Firebase ID token using Google's public JWKS and enforces
  * OWNER_EMAIL or active Firestore profile permissions for `documents[action]`.
- * Returns { email, token, projectId, databaseId } or null (after writing 401/403/500).
+ * Returns { email, token, projectId, databaseId, isOwner, isSuperAdmin, profile }
+ * or null (after writing 401/403/500).
  */
 export async function authorizeDocumentAction(req, res, action) {
   const token = extractBearerToken(req);
@@ -222,64 +258,153 @@ export async function authorizeDocumentAction(req, res, action) {
 
   const email = rawEmail.toLowerCase();
   const ownerEmail = (process.env.OWNER_EMAIL || '').trim().toLowerCase();
+  const isOwner = Boolean(ownerEmail && email === ownerEmail);
 
-  if (ownerEmail && email === ownerEmail) {
-    return { email, token, projectId, databaseId };
-  }
-
-  const profileUrl = `${getFirestoreDocumentsBaseUrl(
-    projectId,
-    databaseId
-  )}/profiles/${encodeURIComponent(email)}`;
-
-  let profileRes;
+  let profile = null;
   try {
-    profileRes = await fetch(profileUrl, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
+    const profileResult = await readFirestoreDocWithToken({
+      projectId,
+      databaseId,
+      collectionName: 'profiles',
+      docId: email,
+      token,
     });
+
+    if (profileResult.status === 401) {
+      sendJson(res, 401, { error: 'Invalid or expired authentication token.' });
+      return null;
+    }
+
+    if (profileResult.ok) {
+      profile = profileResult.data;
+    } else if (!isOwner) {
+      if (profileResult.status === 403 || profileResult.status === 404) {
+        sendJson(res, 403, { error: 'Access denied.' });
+        return null;
+      }
+      sendJson(res, 502, { error: 'Unable to verify staff permissions.' });
+      return null;
+    }
   } catch {
-    sendJson(res, 502, { error: 'Unable to verify staff permissions.' });
-    return null;
-  }
-
-  if (profileRes.status === 401) {
-    sendJson(res, 401, { error: 'Invalid or expired authentication token.' });
-    return null;
-  }
-
-  if (profileRes.status === 403 || profileRes.status === 404) {
-    sendJson(res, 403, { error: 'Access denied.' });
-    return null;
-  }
-
-  if (!profileRes.ok) {
-    sendJson(res, 502, { error: 'Unable to verify staff permissions.' });
-    return null;
-  }
-
-  let profileDoc;
-  try {
-    profileDoc = await profileRes.json();
-  } catch {
-    sendJson(res, 502, { error: 'Unable to verify staff permissions.' });
-    return null;
+    if (!isOwner) {
+      sendJson(res, 502, { error: 'Unable to verify staff permissions.' });
+      return null;
+    }
   }
 
   const allowedActions = Array.isArray(action) ? action : [action];
-  const profile = decodeFirestoreFields(profileDoc?.fields);
-  const isActive = profile.isActive === true;
-  const isSuperAdmin = profile.role === 'super_admin';
+  const isActive = profile?.isActive === true;
+  const isSuperAdmin = isOwner || (isActive && profile?.role === 'super_admin');
   const hasDocAction = allowedActions.some(
-    (act) => profile.permissions?.documents?.[act] === true
+    (act) => profile?.permissions?.documents?.[act] === true
   );
 
-  if (!isActive || (!isSuperAdmin && !hasDocAction)) {
+  if (!isOwner && (!isActive || (!isSuperAdmin && !hasDocAction))) {
     sendJson(res, 403, { error: 'Permission denied.' });
     return null;
   }
 
-  return { email, token, projectId, databaseId };
+  return {
+    email,
+    token,
+    projectId,
+    databaseId,
+    isOwner,
+    isSuperAdmin,
+    profile,
+  };
+}
+
+/**
+ * Verifies that the authenticated caller can access `branchId` and loads the
+ * branch document from Firestore via REST API using the user's token (so rules apply).
+ * Rejects missing, disabled, or unauthorized branches and returns `{ branchId, branchData, rawDriveFolderName }`.
+ */
+export async function authorizeBranchAccess({
+  auth,
+  branchId,
+  requireSuperAdmin = false,
+  res,
+}) {
+  if (!isValidFirestoreId(branchId)) {
+    sendJson(res, 400, { error: 'Invalid or missing branch identifier.' });
+    return null;
+  }
+
+  if (requireSuperAdmin) {
+    if (!auth.isOwner && !auth.isSuperAdmin) {
+      sendJson(res, 403, {
+        error: 'Only super admins can move folders between branches.',
+      });
+      return null;
+    }
+  } else {
+    const profileBranches = Array.isArray(auth.profile?.branches)
+      ? auth.profile.branches
+      : [];
+    const hasBranchAccess =
+      auth.isOwner || auth.isSuperAdmin || profileBranches.includes(branchId);
+
+    if (!hasBranchAccess) {
+      sendJson(res, 403, { error: 'You do not have access to this branch.' });
+      return null;
+    }
+  }
+
+  let branchResult;
+  try {
+    branchResult = await readFirestoreDocWithToken({
+      projectId: auth.projectId,
+      databaseId: auth.databaseId,
+      collectionName: 'branches',
+      docId: branchId,
+      token: auth.token,
+    });
+  } catch {
+    sendJson(res, 502, { error: 'Unable to verify selected branch.' });
+    return null;
+  }
+
+  if (branchResult.status === 401) {
+    sendJson(res, 401, { error: 'Invalid or expired authentication token.' });
+    return null;
+  }
+  if (branchResult.status === 403) {
+    sendJson(res, 403, { error: 'You do not have access to this branch.' });
+    return null;
+  }
+  if (branchResult.status === 404 || !branchResult.data) {
+    sendJson(res, 404, { error: 'Selected branch was not found.' });
+    return null;
+  }
+  if (!branchResult.ok) {
+    sendJson(res, 502, { error: 'Unable to verify selected branch.' });
+    return null;
+  }
+
+  if (branchResult.data.isActive !== true) {
+    sendJson(res, 403, { error: 'Selected branch is disabled.' });
+    return null;
+  }
+
+  const rawDriveFolderName =
+    typeof branchResult.data.driveFolderName === 'string' &&
+    branchResult.data.driveFolderName.trim()
+      ? branchResult.data.driveFolderName.trim()
+      : typeof branchResult.data.name === 'string'
+        ? branchResult.data.name.trim()
+        : '';
+
+  if (!rawDriveFolderName) {
+    sendJson(res, 400, {
+      error: 'Selected branch is missing a Google Drive folder name.',
+    });
+    return null;
+  }
+
+  return {
+    branchId,
+    branchData: branchResult.data,
+    rawDriveFolderName,
+  };
 }

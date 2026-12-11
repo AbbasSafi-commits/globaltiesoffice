@@ -14,6 +14,7 @@ import { InviteModal } from '../components/permissions/InviteModal';
 import { UserTable } from '../components/permissions/UserTable';
 import { logPermissionActivity } from '../components/permissions/activityLogger';
 import { StaffProfile, useAuth } from '../context/AuthContext';
+import { useBranch } from '../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 
 type ActiveTab = 'users' | 'activity';
@@ -30,10 +31,11 @@ type ConfirmAction =
 
 /**
  * Super-admin-only page for managing invited staff profiles, module permissions,
- * account activation status, and reviewing the permission audit log.
+ * branch access, account activation status, and reviewing the permission audit log.
  */
 export function PermissionsPage() {
   const { profile } = useAuth();
+  const { allBranches, currentBranch } = useBranch();
   const currentUserEmail = (profile?.email || '').toLowerCase();
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('users');
@@ -111,6 +113,7 @@ export function PermissionsPage() {
         action: 'enabled_user',
         targetEmail,
         details: `Re-enabled access for ${target.fullName} (${targetEmail})`,
+        branchId: currentBranch?.id,
       });
 
       showToast('success', `${target.fullName} has been enabled.`);
@@ -155,6 +158,7 @@ export function PermissionsPage() {
           action: 'disabled_user',
           targetEmail,
           details: `Disabled access for ${target.fullName} (${targetEmail})`,
+          branchId: currentBranch?.id,
         });
 
         showToast('success', `${target.fullName} has been disabled.`);
@@ -170,6 +174,7 @@ export function PermissionsPage() {
           action: 'deleted_user',
           targetEmail,
           details: `Removed profile for ${target.fullName} (${targetEmail})`,
+          branchId: currentBranch?.id,
         });
 
         showToast('success', `${target.fullName} has been removed.`);
@@ -193,7 +198,7 @@ export function PermissionsPage() {
             Permissions &amp; Staff Access
           </h1>
           <p className="mt-1 text-sm text-slate-500">
-            Invite authorized Gmail accounts, control module access, and review audit events.
+            Invite authorized Gmail accounts, control branch and module access, and review audit events.
           </p>
         </div>
 
@@ -227,6 +232,7 @@ export function PermissionsPage() {
       {activeTab === 'users' ? (
         <UserTable
           users={users}
+          branches={allBranches}
           loading={loadingUsers}
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
@@ -237,13 +243,15 @@ export function PermissionsPage() {
           onDeleteClick={(u) => setConfirmAction({ type: 'delete', user: u })}
         />
       ) : (
-        <ActivityLog />
+        <ActivityLog branches={allBranches} />
       )}
 
       {/* Invite User Modal */}
       {showInviteModal && (
         <InviteModal
           currentUserEmail={currentUserEmail}
+          branches={allBranches}
+          currentBranchId={currentBranch?.id}
           onClose={() => setShowInviteModal(false)}
           onSuccess={(msg) => showToast('success', msg)}
           onError={(msg) => showToast('error', msg)}
@@ -255,6 +263,8 @@ export function PermissionsPage() {
         <EditPermissionsModal
           targetUser={editingUser}
           currentUserEmail={currentUserEmail}
+          branches={allBranches}
+          currentBranchId={currentBranch?.id}
           onClose={() => setEditingUser(null)}
           onSuccess={(msg) => showToast('success', msg)}
           onError={(msg) => showToast('error', msg)}

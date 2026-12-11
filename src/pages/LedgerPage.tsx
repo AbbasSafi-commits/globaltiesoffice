@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AlertCircle, ArrowUpRight, Search, X } from 'lucide-react';
-import { collection, onSnapshot } from 'firebase/firestore';
+import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { ClientRecord } from '../components/clients/clientTypes';
 import { formatPkr, LedgerEntryRecord } from '../components/ledger/ledgerTypes';
 import { useAuth } from '../context/AuthContext';
+import { useBranch } from '../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 
 interface ClientLedgerSummary {
@@ -24,6 +25,8 @@ interface ClientLedgerSummary {
  */
 export function LedgerPage() {
   const { can } = useAuth();
+  const { currentBranch } = useBranch();
+  const branchId = currentBranch?.id || '';
   const navigate = useNavigate();
   const canViewClients = can('clients', 'view');
 
@@ -33,10 +36,23 @@ export function LedgerPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Subscribe to all ledger entries
+  // Subscribe to ledger entries in the active branch
   useEffect(() => {
-    const unsubscribe = onSnapshot(
+    setEntries([]);
+    setErrorMsg(null);
+    if (!branchId) {
+      setLoadingLedger(false);
+      return;
+    }
+
+    setLoadingLedger(true);
+    const ledgerQuery = query(
       collection(db, 'ledger'),
+      where('branchId', '==', branchId)
+    );
+
+    const unsubscribe = onSnapshot(
+      ledgerQuery,
       (snapshot) => {
         const list: LedgerEntryRecord[] = snapshot.docs.map((docSnap) => ({
           id: docSnap.id,
@@ -56,14 +72,20 @@ export function LedgerPage() {
     );
 
     return () => unsubscribe();
-  }, []);
+  }, [branchId]);
 
-  // Optionally enrich with client details if user also has clients view permission
+  // Optionally enrich with client details in the active branch if user has clients view permission
   useEffect(() => {
-    if (!canViewClients) return;
+    setClientsMap({});
+    if (!canViewClients || !branchId) return;
+
+    const clientsQuery = query(
+      collection(db, 'clients'),
+      where('branchId', '==', branchId)
+    );
 
     const unsubscribe = onSnapshot(
-      collection(db, 'clients'),
+      clientsQuery,
       (snapshot) => {
         const map: Record<string, ClientRecord> = {};
         for (const docSnap of snapshot.docs) {
@@ -80,7 +102,7 @@ export function LedgerPage() {
     );
 
     return () => unsubscribe();
-  }, [canViewClients]);
+  }, [canViewClients, branchId]);
 
   // Group ledger entries by clientId and merge with known clients
   const summaries = useMemo(() => {

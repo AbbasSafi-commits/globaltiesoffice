@@ -1,9 +1,11 @@
 import { Lock, Pencil, Search, Trash2, UserCheck, UserPlus, UserX } from 'lucide-react';
 import { StaffProfile } from '../../context/AuthContext';
+import { BranchRecord } from '../branches/branchTypes';
 import { formatRoleName, OWNER_EMAIL } from './permissionPresets';
 
 interface UserTableProps {
   users: StaffProfile[];
+  branches: BranchRecord[];
   loading: boolean;
   searchQuery: string;
   onSearchChange: (query: string) => void;
@@ -26,10 +28,11 @@ function getStaffInitials(name?: string, email?: string): string {
 
 /**
  * Displays all staff profiles from Firestore with search filtering,
- * owner/self lock protection, and administrative actions.
+ * branch access chips, owner/self lock protection, and administrative actions.
  */
 export function UserTable({
   users,
+  branches,
   loading,
   searchQuery,
   onSearchChange,
@@ -39,6 +42,7 @@ export function UserTable({
   onToggleActiveClick,
   onDeleteClick,
 }: UserTableProps) {
+  const branchMap = new Map(branches.map((b) => [b.id, b]));
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
   const filteredUsers = users.filter((staff) => {
@@ -120,6 +124,7 @@ export function UserTable({
                 <th className="px-6 py-3">Name</th>
                 <th className="px-6 py-3">Gmail</th>
                 <th className="px-6 py-3">Role</th>
+                <th className="px-6 py-3">Branches</th>
                 <th className="px-6 py-3">Status</th>
                 <th className="px-6 py-3 text-right">Actions</th>
               </tr>
@@ -129,6 +134,7 @@ export function UserTable({
                 const locked = isLockedAccount(staff.email);
                 const active = staff.isActive === true;
                 const isSuper = staff.role === 'super_admin';
+                const assignedIds = Array.isArray(staff.branches) ? staff.branches : [];
 
                 return (
                   <tr key={staff.email} className="hover:bg-slate-50/80 transition-colors">
@@ -158,6 +164,32 @@ export function UserTable({
                       >
                         {formatRoleName(staff.role)}
                       </span>
+                    </td>
+
+                    <td className="px-6 py-3.5">
+                      {isSuper ? (
+                        <span className="inline-flex items-center rounded-md bg-blue-50 px-2 py-0.5 text-[11px] font-medium text-primary whitespace-nowrap">
+                          All branches
+                        </span>
+                      ) : assignedIds.length === 0 ? (
+                        <span className="inline-flex items-center rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 whitespace-nowrap">
+                          None assigned
+                        </span>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5 max-w-[260px]">
+                          {assignedIds.map((branchId) => {
+                            const branch = branchMap.get(branchId);
+                            return (
+                              <span
+                                key={branchId}
+                                className="inline-flex items-center rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 whitespace-nowrap"
+                              >
+                                {branch ? branch.name : 'Unknown branch'}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
                     </td>
 
                     <td className="px-6 py-3.5 whitespace-nowrap">

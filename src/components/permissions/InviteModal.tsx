@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { BranchRecord } from '../branches/branchTypes';
 import { logPermissionActivity } from './activityLogger';
 import { PermissionGrid } from './PermissionGrid';
 import {
@@ -15,6 +16,8 @@ import {
 
 interface InviteModalProps {
   currentUserEmail: string;
+  branches: BranchRecord[];
+  currentBranchId?: string;
   onClose: () => void;
   onSuccess: (message: string) => void;
   onError: (message: string) => void;
@@ -23,18 +26,24 @@ interface InviteModalProps {
 const GMAIL_REGEX = /^[a-z0-9._%+-]+@gmail\.com$/;
 
 /**
- * Modal for inviting a new Gmail user, assigning a role preset or custom permissions,
+ * Modal for inviting a new Gmail user, assigning branch access, a role preset or custom permissions,
  * and preventing overwrites of existing profiles.
  */
 export function InviteModal({
   currentUserEmail,
+  branches,
+  currentBranchId,
   onClose,
   onSuccess,
   onError,
 }: InviteModalProps) {
+  const activeBranches = branches.filter((b) => b.isActive);
   const [fullName, setFullName] = useState('');
   const [gmail, setGmail] = useState('');
   const [role, setRole] = useState<RolePresetKey>('manager');
+  const [selectedBranches, setSelectedBranches] = useState<string[]>(() =>
+    activeBranches.length === 1 ? [activeBranches[0].id] : []
+  );
   const [permissions, setPermissions] = useState<FullPermissionsGrid>(() =>
     getPresetPermissions('manager')
   );
@@ -55,6 +64,14 @@ export function InviteModal({
     }
   };
 
+  const toggleBranch = (branchId: string) => {
+    setSelectedBranches((prev) =>
+      prev.includes(branchId)
+        ? prev.filter((id) => id !== branchId)
+        : [...prev, branchId]
+    );
+  };
+
   const validateInputs = (): { cleanName: string; cleanEmail: string } | null => {
     const cleanName = fullName.trim();
     const cleanEmail = gmail.trim().toLowerCase();
@@ -73,6 +90,10 @@ export function InviteModal({
     }
     if (!GMAIL_REGEX.test(cleanEmail)) {
       setValidationError('Please enter a valid @gmail.com address.');
+      return null;
+    }
+    if (role !== 'super_admin' && selectedBranches.length === 0) {
+      setValidationError('Please select at least one branch for this staff member.');
       return null;
     }
 
@@ -103,6 +124,7 @@ export function InviteModal({
 
       const permissionsToSave =
         role === 'super_admin' ? createFullPermissions() : permissions;
+      const branchesToSave = role === 'super_admin' ? [] : selectedBranches;
 
       try {
         await setDoc(profileRef, {
@@ -110,6 +132,7 @@ export function InviteModal({
           fullName: cleanName,
           role,
           isActive: true,
+          branches: branchesToSave,
           permissions: permissionsToSave,
           createdAt: serverTimestamp(),
           createdBy: currentUserEmail.toLowerCase(),
@@ -123,6 +146,7 @@ export function InviteModal({
         action: 'invited_user',
         targetEmail: cleanEmail,
         details: `Invited ${cleanName} (${cleanEmail}) as ${formatRoleName(role)}`,
+        branchId: currentBranchId,
       });
 
       onSuccess('Invited. Ask them to open the website and sign in with this Gmail.');
@@ -162,7 +186,7 @@ export function InviteModal({
               Invite User
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Grant a staff member Google sign-in access and configure module permissions.
+              Grant a staff member Google sign-in access and configure branch and module permissions.
             </p>
           </div>
           <button
@@ -233,6 +257,56 @@ export function InviteModal({
               </div>
             </div>
 
+            {/* Branch Access Card */}
+            {role !== 'super_admin' && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/40 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                    Branch Access <span className="text-danger">*</span>
+                  </span>
+                  <span className="text-xs text-slate-500">
+                    Select at least one branch
+                  </span>
+                </div>
+
+                {activeBranches.length === 0 ? (
+                  <p className="text-xs text-amber-700">
+                    No active branches available. Create a branch first on the Branches page.
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {activeBranches.map((branch) => {
+                      const checked = selectedBranches.includes(branch.id);
+                      return (
+                        <label
+                          key={branch.id}
+                          className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 text-sm cursor-pointer transition-colors ${
+                            checked
+                              ? 'border-primary bg-blue-50/50 text-slate-900'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={submitting}
+                            onChange={() => toggleBranch(branch.id)}
+                            className="h-4 w-4 rounded border-slate-300 text-primary focus:ring-primary/20"
+                          />
+                          <span className="font-medium truncate">{branch.name}</span>
+                          {branch.city && (
+                            <span className="text-xs text-slate-400 truncate">
+                              ({branch.city})
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Role & Permissions Card */}
             <div className="rounded-xl border border-slate-200 bg-slate-50/40 p-4 space-y-4">
               <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
@@ -265,10 +339,10 @@ export function InviteModal({
                   <AlertTriangle className="h-5 w-5 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
                   <div className="text-sm text-red-900">
                     <p className="font-semibold">
-                      Full access to everything including users and passwords. Use carefully.
+                      Full access to everything including all branches, users, and passwords. Use carefully.
                     </p>
                     <p className="mt-1 text-xs text-red-700">
-                      The permission grid is hidden for Super Admins because they automatically have full access to all modules and user management.
+                      The permission grid and branch checkboxes are hidden for Super Admins because they automatically have full access to all branches and modules.
                     </p>
                   </div>
                 </div>

@@ -12,6 +12,7 @@ import { logBrowseActivity, WebsiteRecord } from '../components/browse/browseTyp
 import { WebsiteCard } from '../components/browse/WebsiteCard';
 import { WebsiteFormModal } from '../components/browse/WebsiteFormModal';
 import { useAuth } from '../context/AuthContext';
+import { useBranch } from '../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 
 interface ToastState {
@@ -44,6 +45,7 @@ function resolveSearchDestination(rawInput: string): string | null {
  */
 export function BrowsePage() {
   const { profile, isSuperAdmin } = useAuth();
+  const { currentBranch } = useBranch();
   const currentUserEmail = (profile?.email || '').toLowerCase();
 
   const [websites, setWebsites] = useState<WebsiteRecord[]>([]);
@@ -118,6 +120,7 @@ export function BrowsePage() {
         action: 'opened_website',
         websiteName: website.name,
         targetId: website.id,
+        branchId: currentBranch?.id,
         details: `Opened website "${website.name}"`,
       });
     } catch {
@@ -143,6 +146,7 @@ export function BrowsePage() {
           action: 'deleted_website',
           websiteName: siteToDelete.name,
           targetId: siteToDelete.id,
+          branchId: currentBranch?.id,
           details: `Deleted website "${siteToDelete.name}"`,
         });
       } catch {
@@ -349,6 +353,7 @@ export function BrowsePage() {
           existingWebsite={editingWebsite}
           defaultSortOrder={nextSortOrder}
           currentUserEmail={currentUserEmail}
+          currentBranchId={currentBranch?.id}
           onClose={() => {
             setShowFormModal(false);
             setEditingWebsite(null);

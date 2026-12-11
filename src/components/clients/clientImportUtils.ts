@@ -2,17 +2,10 @@ import * as XLSX from 'xlsx';
 import {
   collection,
   doc,
-  documentId,
-  DocumentData,
   getDocs,
-  limit,
-  orderBy,
-  Query,
-  QueryDocumentSnapshot,
-  QuerySnapshot,
   query,
   serverTimestamp,
-  startAfter,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
@@ -543,58 +536,43 @@ function normalizeImportedCnic(rawCnic: string): string {
 }
 
 /**
- * Fetches existing client records from Firestore in bounded paginated batches so
- * duplicate detection checks the full directory rather than only the first 25 rows.
+ * Fetches existing client records from Firestore within the active branch so
+ * duplicate detection stays branch-scoped without requiring a composite index.
  */
-export async function fetchExistingClientsForDuplicateCheck(): Promise<
-  ExistingClientMatchSnapshot[]
-> {
-  const results: ExistingClientMatchSnapshot[] = [];
-  let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
-  const BATCH_LIMIT = 500;
+export async function fetchExistingClientsForDuplicateCheck(
+  branchId: string
+): Promise<ExistingClientMatchSnapshot[]> {
+  if (!branchId) return [];
+  const snap = await getDocs(
+    query(collection(db, 'clients'), where('branchId', '==', branchId))
+  );
 
-  while (true) {
-    const clientsQuery: Query<DocumentData> = lastDoc
-      ? query(
-          collection(db, 'clients'),
-          orderBy(documentId()),
-          startAfter(lastDoc),
-          limit(BATCH_LIMIT)
-        )
-      : query(collection(db, 'clients'), orderBy(documentId()), limit(BATCH_LIMIT));
-
-    const snap: QuerySnapshot<DocumentData> = await getDocs(clientsQuery);
-    if (snap.empty) break;
-
-    for (const docSnap of snap.docs) {
-      const data = {
-        id: docSnap.id,
-        ...(docSnap.data() as Omit<ClientRecord, 'id'>),
-      };
-      results.push({
-        id: docSnap.id,
-        data,
-        normCnic: normalizeCnicForMatch(data.cnic || ''),
-        normMobile: normalizeMobileForMatch(data.mobile || ''),
-        normName: normalizeNameForMatch(data.nameLower || data.name || ''),
-      });
-    }
-
-    if (snap.docs.length < BATCH_LIMIT) break;
-    lastDoc = snap.docs[snap.docs.length - 1];
-  }
-
-  return results;
+  return snap.docs.map((docSnap) => {
+    const data = {
+      id: docSnap.id,
+      ...(docSnap.data() as Omit<ClientRecord, 'id'>),
+    };
+    return {
+      id: docSnap.id,
+      data,
+      normCnic: normalizeCnicForMatch(data.cnic || ''),
+      normMobile: normalizeMobileForMatch(data.mobile || ''),
+      normName: normalizeNameForMatch(data.nameLower || data.name || ''),
+    };
+  });
 }
 
 /**
- * Fetches existing familyGroups so imported rows sharing a Family name link to the existing group.
+ * Fetches existing familyGroups in the active branch so imported rows sharing a Family name link to the existing group.
  */
-export async function fetchExistingFamiliesForImport(): Promise<
-  ExistingFamilyMatchSnapshot[]
-> {
+export async function fetchExistingFamiliesForImport(
+  branchId: string
+): Promise<ExistingFamilyMatchSnapshot[]> {
+  if (!branchId) return [];
   try {
-    const snap = await getDocs(collection(db, 'familyGroups'));
+    const snap = await getDocs(
+      query(collection(db, 'familyGroups'), where('branchId', '==', branchId))
+    );
     return snap.docs
       .map((docSnap) => {
         const data = docSnap.data() as Omit<FamilyGroupRecord, 'id'>;
@@ -928,10 +906,11 @@ export function buildImportPlan(params: {
 export async function executeClientImportBatch(params: {
   plan: ImportExecutionPlan;
   fileName: string;
+  branchId: string;
   currentUserEmail: string;
   onProgress?: (completed: number, total: number) => void;
 }): Promise<ImportRollbackRecord> {
-  const { plan, fileName, currentUserEmail, onProgress } = params;
+  const { plan, fileName, branchId, currentUserEmail, onProgress } = params;
   const emailLower = currentUserEmail.toLowerCase();
   const importBatchId = `imp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -979,6 +958,7 @@ export async function executeClientImportBatch(params: {
       await flushBatch();
     }
     batch.set(doc(db, 'familyGroups', fam.id), {
+      branchId,
       familyName: fam.familyName,
       memberCount: 0,
       importBatchId,
@@ -1018,6 +998,7 @@ export async function executeClientImportBatch(params: {
       }
 
       batch.set(clientRef, {
+        branchId,
         name: row.clientFields.name,
         nameLower: row.clientFields.nameLower,
         fatherName: row.clientFields.fatherName,
@@ -1081,6 +1062,7 @@ export async function executeClientImportBatch(params: {
       createdLoginIds.push(loginRef.id);
 
       batch.set(loginRef, {
+        branchId,
         clientId: targetClientId,
         clientName: row.clientFields.name,
         departmentName: row.loginDraft.departmentName,
@@ -1117,6 +1099,7 @@ export async function executeClientImportBatch(params: {
     userEmail: emailLower,
     action: 'imported_clients',
     targetId: importBatchId,
+    branchId,
     details: `Imported ${plan.createCount} created, ${plan.updateCount} updated clients, ${plan.loginCount} portal logins, and ${createdFamilyIds.length} family groups from "${fileName}" (batch ${importBatchId})`,
   });
 
@@ -1138,8 +1121,9 @@ export async function executeClientImportBatch(params: {
 export async function undoClientImportBatch(params: {
   rollback: ImportRollbackRecord;
   currentUserEmail: string;
+  branchId?: string;
 }): Promise<void> {
-  const { rollback, currentUserEmail } = params;
+  const { rollback, currentUserEmail, branchId } = params;
   const emailLower = currentUserEmail.toLowerCase();
 
   let batch = writeBatch(db);
@@ -1202,6 +1186,7 @@ export async function undoClientImportBatch(params: {
     userEmail: emailLower,
     action: 'undid_client_import',
     targetId: rollback.importBatchId,
+    branchId,
     details: `Undid client import batch ${rollback.importBatchId} (${rollback.createdClientIds.length} clients, ${rollback.createdLoginIds.length} logins removed)`,
   });
 }

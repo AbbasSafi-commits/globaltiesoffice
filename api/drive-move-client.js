@@ -1,10 +1,15 @@
 import {
+  authorizeBranchAccess,
   authorizeDocumentAction,
   enforceSameOrigin,
   isValidFirestoreId,
   sendJson,
 } from './_lib/auth.js';
-import { moveClientFolderInDrive, sanitizeDriveName } from './_lib/drive.js';
+import {
+  moveClientFolderInDrive,
+  moveFamilyFolderInDrive,
+  sanitizeDriveName,
+} from './_lib/drive.js';
 
 const MAX_JSON_BYTES = 64 * 1024;
 
@@ -41,7 +46,8 @@ export default async function handler(req, res) {
     return;
   }
 
-  // Same permission requirement as document upload ("documents" "add")
+  // Same base permission requirement as document upload ("documents" "add");
+  // branch transfers additionally require super_admin or OWNER_EMAIL below.
   const auth = await authorizeDocumentAction(req, res, 'add');
   if (!auth) return;
 
@@ -57,15 +63,16 @@ export default async function handler(req, res) {
     return;
   }
 
+  const toBranchId =
+    typeof body?.toBranchId === 'string' ? body.toBranchId.trim() : '';
+  const currentBranchId =
+    typeof body?.branchId === 'string' ? body.branchId.trim() : '';
+  const moveFamilyFolder = body?.moveFamilyFolder === true;
+
   const clientId = typeof body?.clientId === 'string' ? body.clientId.trim() : '';
   const rawClientName =
     typeof body?.clientName === 'string' ? body.clientName.trim() : '';
   const sanitizedClientName = sanitizeDriveName(rawClientName);
-
-  if (!isValidFirestoreId(clientId) || !sanitizedClientName) {
-    sendJson(res, 400, { error: 'Invalid client identifier or name.' });
-    return;
-  }
 
   const familyId = typeof body?.familyId === 'string' ? body.familyId.trim() : '';
   const rawFamilyName =
@@ -79,15 +86,92 @@ export default async function handler(req, res) {
     }
   }
 
-  try {
-    const result = await moveClientFolderInDrive({
-      clientId,
-      clientName: sanitizedClientName,
-      familyId,
-      familyName: sanitizedFamilyName,
-    });
+  // Moving a whole family folder requires a valid familyId + familyName;
+  // moving a client folder requires clientId + clientName.
+  if (!moveFamilyFolder) {
+    if (!isValidFirestoreId(clientId) || !sanitizedClientName) {
+      sendJson(res, 400, { error: 'Invalid client identifier or name.' });
+      return;
+    }
+  } else if (!familyId || !sanitizedFamilyName) {
+    sendJson(res, 400, { error: 'Invalid family identifier or name.' });
+    return;
+  } else if (clientId && (!isValidFirestoreId(clientId) || !sanitizedClientName)) {
+    sendJson(res, 400, { error: 'Invalid client identifier or name.' });
+    return;
+  }
 
-    sendJson(res, 200, result);
+  // Resolve destination branch Drive folder name server-side via Firestore REST API.
+  // Moving across branches (toBranchId) is strictly limited to OWNER_EMAIL or super_admin.
+  let targetBranchFolderName = '';
+  if (toBranchId) {
+    const branchAccess = await authorizeBranchAccess({
+      auth,
+      branchId: toBranchId,
+      requireSuperAdmin: true,
+      res,
+    });
+    if (!branchAccess) return;
+    targetBranchFolderName = sanitizeDriveName(branchAccess.rawDriveFolderName);
+  } else if (currentBranchId) {
+    const branchAccess = await authorizeBranchAccess({
+      auth,
+      branchId: currentBranchId,
+      requireSuperAdmin: false,
+      res,
+    });
+    if (!branchAccess) return;
+    targetBranchFolderName = sanitizeDriveName(branchAccess.rawDriveFolderName);
+  } else {
+    const rawBranchFolderName =
+      typeof body?.branchFolderName === 'string'
+        ? body.branchFolderName.trim()
+        : '';
+    targetBranchFolderName = sanitizeDriveName(rawBranchFolderName);
+  }
+
+  try {
+    let familyMoveResult = null;
+    if (moveFamilyFolder && familyId && sanitizedFamilyName) {
+      familyMoveResult = await moveFamilyFolderInDrive({
+        familyId,
+        familyName: sanitizedFamilyName,
+        branchFolderName: targetBranchFolderName,
+      });
+    }
+
+    let clientMoveResult = null;
+    if (clientId && sanitizedClientName) {
+      clientMoveResult = await moveClientFolderInDrive({
+        clientId,
+        clientName: sanitizedClientName,
+        familyId,
+        familyName: sanitizedFamilyName,
+        branchFolderName: targetBranchFolderName,
+      });
+    }
+
+    const combinedMoved = Boolean(
+      clientMoveResult?.moved || familyMoveResult?.moved
+    );
+    const reason =
+      clientMoveResult?.reason || familyMoveResult?.reason || undefined;
+
+    sendJson(res, 200, {
+      moved: combinedMoved,
+      ...(reason ? { reason } : {}),
+      ...(clientMoveResult?.folderId
+        ? { folderId: clientMoveResult.folderId }
+        : familyMoveResult?.folderId
+          ? { folderId: familyMoveResult.folderId }
+          : {}),
+      ...(clientMoveResult?.targetParentId
+        ? { targetParentId: clientMoveResult.targetParentId }
+        : familyMoveResult?.targetParentId
+          ? { targetParentId: familyMoveResult.targetParentId }
+          : {}),
+      ...(familyMoveResult ? { familyFolderMoved: familyMoveResult.moved } : {}),
+    });
   } catch {
     console.error('Failed to move client Drive folder.');
     sendJson(res, 502, { error: 'Failed to move client Drive folder.' });

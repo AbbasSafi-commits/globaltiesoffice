@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { NavLink, Outlet, useLocation } from 'react-router-dom';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
+  ArrowLeftRight,
   BookOpen,
+  Building2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -15,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { ModuleKey, useAuth } from '../context/AuthContext';
+import { useBranch } from '../context/BranchContext';
 import { BrandLogo } from './BrandLogo';
 
 interface NavItem {
@@ -55,11 +58,13 @@ function getInitials(name: string): string {
  */
 export function AppLayout() {
   const { profile, isSuperAdmin, can, signOut } = useAuth();
+  const { currentBranch } = useBranch();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement>(null);
   const location = useLocation();
+  const navigate = useNavigate();
 
   const visibleNavItems = NAV_ITEMS.filter((item) => {
     if (item.superAdminOnly) return isSuperAdmin;
@@ -102,6 +107,11 @@ export function AppLayout() {
     };
   }, [profileMenuOpen]);
 
+  const handleSwitchBranch = (onNavigate?: () => void) => {
+    if (onNavigate) onNavigate();
+    navigate('/branches');
+  };
+
   const renderSidebarContent = (collapsed: boolean, onNavigate?: () => void) => (
     <div className="flex h-full flex-col bg-sidebar text-white select-none">
       <div
@@ -139,7 +149,41 @@ export function AppLayout() {
         )}
       </div>
 
-      <nav className="flex-1 px-3 py-5 space-y-1 overflow-y-auto" aria-label="Primary navigation">
+      {/* Current Branch Badge + Switch Branch */}
+      {currentBranch && (
+        <div className="px-3 pt-4 pb-1 shrink-0">
+          {collapsed ? (
+            <button
+              type="button"
+              onClick={() => handleSwitchBranch(onNavigate)}
+              title={`${currentBranch.name} — Switch branch`}
+              aria-label={`Current branch: ${currentBranch.name}. Switch branch`}
+              className="w-full flex items-center justify-center rounded-lg border border-white/10 bg-white/6 py-2 text-sky-300 hover:bg-white/12 hover:text-white transition-colors cursor-pointer"
+            >
+              <Building2 className="h-4 w-4 shrink-0" />
+            </button>
+          ) : (
+            <div className="rounded-xl border border-white/10 bg-white/6 px-3 py-2.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <Building2 className="h-3.5 w-3.5 text-sky-300 shrink-0" />
+                <span className="text-xs font-semibold text-white truncate">
+                  {currentBranch.name}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleSwitchBranch(onNavigate)}
+                className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] font-medium text-sky-300 hover:text-white transition-colors cursor-pointer"
+              >
+                <ArrowLeftRight className="h-3 w-3 shrink-0" />
+                <span>Switch branch</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto" aria-label="Primary navigation">
         {collapsed && !onNavigate && (
           <button
             type="button"
@@ -262,6 +306,21 @@ export function AppLayout() {
                 className="hidden sm:inline h-3.5 w-3.5 text-slate-400 shrink-0"
                 aria-hidden="true"
               />
+              {currentBranch && (
+                <>
+                  <NavLink
+                    to="/branches"
+                    className="hidden sm:inline text-slate-500 hover:text-slate-900 transition-colors whitespace-nowrap truncate max-w-[160px]"
+                    title="Switch branch"
+                  >
+                    {currentBranch.name}
+                  </NavLink>
+                  <ChevronRight
+                    className="hidden sm:inline h-3.5 w-3.5 text-slate-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                </>
+              )}
               {isClientDetail && (
                 <>
                   <NavLink

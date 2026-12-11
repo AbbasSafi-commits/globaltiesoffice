@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Eye, EyeOff, X } from 'lucide-react';
 import { serverTimestamp } from 'firebase/firestore';
 import { useAuth } from '../../context/AuthContext';
+import { useBranch } from '../../context/BranchContext';
 import { handleFirestoreError, OperationType } from '../../lib/firebase';
 import {
   commitPortalLoginMutation,
@@ -35,6 +36,8 @@ export function LoginFormModal({
   onError,
 }: LoginFormModalProps) {
   const { can } = useAuth();
+  const { currentBranch } = useBranch();
+  const branchId = existingLogin?.branchId || currentBranch?.id || '';
   const canSyncClientSummary = can('clients', 'edit');
   const isEditMode = Boolean(existingLogin);
 
@@ -101,6 +104,7 @@ export function LoginFormModal({
           await commitPortalLoginMutation({
             mode: 'edit',
             clientId,
+            branchId: branchId || undefined,
             loginId: existingLogin.id,
             payload: payloadBase,
             departmentName: cleanDepartment,
@@ -116,6 +120,7 @@ export function LoginFormModal({
           clientId,
           websiteName: cleanDepartment,
           targetId: existingLogin.id,
+          branchId,
           details: `Updated portal login "${cleanDepartment}" for client "${clientName}"`,
         });
 
@@ -126,6 +131,7 @@ export function LoginFormModal({
           const result = await commitPortalLoginMutation({
             mode: 'add',
             clientId,
+            branchId: branchId || undefined,
             payload: {
               ...payloadBase,
               createdAt: serverTimestamp(),
@@ -145,6 +151,7 @@ export function LoginFormModal({
           clientId,
           websiteName: cleanDepartment,
           targetId: createdId,
+          branchId,
           details: `Added portal login "${cleanDepartment}" for client "${clientName}"`,
         });
 

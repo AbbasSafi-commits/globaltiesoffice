@@ -7,6 +7,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { useAuth } from '../../context/AuthContext';
+import { useBranch } from '../../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { LoginFormModal } from './LoginFormModal';
 import { PortalLoginCard } from './PortalLoginCard';
@@ -33,6 +34,8 @@ export function ClientLoginsTab({
   onError,
 }: ClientLoginsTabProps) {
   const { profile, can } = useAuth();
+  const { currentBranch } = useBranch();
+  const branchId = currentBranch?.id || '';
   const currentUserEmail = (profile?.email || '').toLowerCase();
 
   const canAdd = can('portal_logins', 'add');
@@ -49,18 +52,19 @@ export function ClientLoginsTab({
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
-    const loginsQuery = query(
-      collection(db, 'portalLogins'),
-      where('clientId', '==', clientId)
-    );
+    const loginsQuery = branchId
+      ? query(collection(db, 'portalLogins'), where('branchId', '==', branchId))
+      : query(collection(db, 'portalLogins'), where('clientId', '==', clientId));
 
     const unsubscribe = onSnapshot(
       loginsQuery,
       (snapshot) => {
-        const items: PortalLoginRecord[] = snapshot.docs.map((docSnap) => ({
-          id: docSnap.id,
-          ...(docSnap.data() as Omit<PortalLoginRecord, 'id'>),
-        }));
+        const items: PortalLoginRecord[] = snapshot.docs
+          .map((docSnap) => ({
+            id: docSnap.id,
+            ...(docSnap.data() as Omit<PortalLoginRecord, 'id'>),
+          }))
+          .filter((item) => !branchId || item.clientId === clientId);
 
         items.sort((a, b) => {
           const aTime =
@@ -88,7 +92,7 @@ export function ClientLoginsTab({
     );
 
     return () => unsubscribe();
-  }, [clientId, onError]);
+  }, [clientId, branchId, onError]);
 
   const handleConfirmDelete = async () => {
     if (!deletingLogin || !canDelete) return;
@@ -100,6 +104,7 @@ export function ClientLoginsTab({
         await commitPortalLoginMutation({
           mode: 'delete',
           clientId,
+          branchId: branchId || undefined,
           loginId: deletingLogin.id,
           canSyncClientSummary,
         });
@@ -113,6 +118,7 @@ export function ClientLoginsTab({
         clientId,
         websiteName: deletingLogin.departmentName,
         targetId: deletingLogin.id,
+        branchId,
         details: `Deleted portal login "${deletingLogin.departmentName}" for client "${clientName}"`,
       });
 

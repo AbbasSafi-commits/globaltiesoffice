@@ -8,6 +8,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import { useBranch } from '../../context/BranchContext';
 import {
   logPortalLoginActivity,
   normalizeSafeUrl,
@@ -57,6 +58,8 @@ export function PortalLoginCard({
   onSuccess,
   onError,
 }: PortalLoginCardProps) {
+  const { currentBranch } = useBranch();
+  const branchId = login.branchId || currentBranch?.id || '';
   const [passwordCountdown, setPasswordCountdown] = useState<number>(0);
   const [pinCountdown, setPinCountdown] = useState<number>(0);
 
@@ -133,6 +136,7 @@ export function PortalLoginCard({
         clientId,
         websiteName: login.departmentName,
         targetId: login.id,
+        branchId,
         details: `Revealed ${isPassword ? 'password' : 'PIN code'} for "${login.departmentName}" (${clientName})`,
       });
     } catch {
@@ -164,6 +168,7 @@ export function PortalLoginCard({
         clientId,
         websiteName: login.departmentName,
         targetId: login.id,
+        branchId,
         details: `Copied ${label.toLowerCase()} for "${login.departmentName}" (${clientName})`,
       });
     } catch {
@@ -189,6 +194,7 @@ export function PortalLoginCard({
         clientId,
         websiteName: login.departmentName,
         targetId: login.id,
+        branchId,
         details: `Copied login ID for "${login.departmentName}" (${clientName})`,
       });
     } catch {
@@ -255,6 +261,7 @@ export function PortalLoginCard({
         clientId,
         websiteName: login.departmentName,
         targetId: login.id,
+        branchId,
         details: `Opened & triggered autofill for "${login.departmentName}" (${clientName})`,
       });
     } catch {

@@ -3,10 +3,8 @@ import { Link } from 'react-router-dom';
 import { AlertCircle, FolderOpen, Plus, X } from 'lucide-react';
 import {
   collection,
-  getCountFromServer,
   limit,
   onSnapshot,
-  orderBy,
   query,
   where,
 } from 'firebase/firestore';
@@ -27,14 +25,24 @@ import {
 import { LedgerEntryRecord } from '../components/ledger/ledgerTypes';
 import { ActivityLogRecord } from '../components/permissions/ActivityLog';
 import { useAuth } from '../context/AuthContext';
+import { useBranch } from '../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+
+function getTimestampMillis(ts?: { toDate?: () => Date; toMillis?: () => number } | null): number {
+  if (!ts) return 0;
+  if (typeof ts.toMillis === 'function') return ts.toMillis();
+  if (typeof ts.toDate === 'function') return ts.toDate().getTime();
+  return 0;
+}
 
 /**
  * Main Global Ties dashboard displaying only the KPI cards and sections
- * that the signed-in staff member has permission to view.
+ * that the signed-in staff member has permission to view, scoped to currentBranch.
  */
 export function DashboardPage() {
   const { profile, isSuperAdmin, can } = useAuth();
+  const { currentBranch } = useBranch();
+  const branchId = currentBranch?.id || '';
 
   const canClientsView = can('clients', 'view');
   const canClientsAdd = can('clients', 'add');
@@ -59,36 +67,21 @@ export function DashboardPage() {
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // 1. Clients summary + chart + expiry alerts (only if can('clients', 'view'))
+  // 1. Clients summary + chart + expiry alerts (scoped by branchId)
   useEffect(() => {
-    if (!canClientsView) {
+    if (!canClientsView || !branchId) {
+      setClients([]);
+      setTotalClientsCount(0);
+      setActiveClientsCount(0);
       setLoadingClients(false);
       return;
     }
 
-    let isMounted = true;
     setLoadingClients(true);
-
-    // Aggregate count reads for exact totals even if office grows beyond 500 clients
-    Promise.all([
-      getCountFromServer(collection(db, 'clients')),
-      getCountFromServer(
-        query(collection(db, 'clients'), where('status', '==', 'Active'))
-      ),
-    ])
-      .then(([totalSnap, activeSnap]) => {
-        if (!isMounted) return;
-        setTotalClientsCount(totalSnap.data().count);
-        setActiveClientsCount(activeSnap.data().count);
-      })
-      .catch(() => {
-        // Live bounded snapshot below will populate fallback counts
-      });
 
     const clientsQuery = query(
       collection(db, 'clients'),
-      orderBy('createdAt', 'desc'),
-      limit(500)
+      where('branchId', '==', branchId)
     );
 
     const unsubscribe = onSnapshot(
@@ -98,11 +91,12 @@ export function DashboardPage() {
           id: docSnap.id,
           ...(docSnap.data() as Omit<ClientRecord, 'id'>),
         }));
+        list.sort(
+          (a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt)
+        );
         setClients(list);
-        if (list.length < 500) {
-          setTotalClientsCount(list.length);
-          setActiveClientsCount(list.filter((c) => c.status === 'Active').length);
-        }
+        setTotalClientsCount(list.length);
+        setActiveClientsCount(list.filter((c) => c.status === 'Active').length);
         setLoadingClients(false);
       },
       (err) => {
@@ -115,41 +109,23 @@ export function DashboardPage() {
       }
     );
 
-    return () => {
-      isMounted = false;
-      unsubscribe();
-    };
-  }, [canClientsView]);
+    return () => unsubscribe();
+  }, [canClientsView, branchId]);
 
-  // 2. Pending cases count + latest active services (only if can('clients', 'view'))
+  // 2. Pending cases count + latest active services (scoped by branchId)
   useEffect(() => {
-    if (!canClientsView) {
+    if (!canClientsView || !branchId) {
+      setCases([]);
+      setPendingCasesCount(0);
       setLoadingCases(false);
       return;
     }
 
-    let isMounted = true;
     setLoadingCases(true);
 
-    getCountFromServer(
-      query(
-        collection(db, 'cases'),
-        where('status', 'in', ['Not Started', 'In Progress', 'Submitted'])
-      )
-    )
-      .then((snap) => {
-        if (!isMounted) return;
-        setPendingCasesCount(snap.data().count);
-      })
-      .catch(() => {
-        // Fallback count derived from bounded snapshot if needed
-      });
-
-    // Single-field orderBy avoids composite index requirements
     const casesQuery = query(
       collection(db, 'cases'),
-      orderBy('createdAt', 'desc'),
-      limit(50)
+      where('branchId', '==', branchId)
     );
 
     const unsubscribe = onSnapshot(
@@ -159,7 +135,17 @@ export function DashboardPage() {
           id: docSnap.id,
           ...(docSnap.data() as Omit<CaseRecord, 'id'>),
         }));
-        setCases(list);
+        list.sort(
+          (a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt)
+        );
+        const pendingCount = list.filter(
+          (c) =>
+            c.status === 'Not Started' ||
+            c.status === 'In Progress' ||
+            c.status === 'Submitted'
+        ).length;
+        setPendingCasesCount(pendingCount);
+        setCases(list.slice(0, 50));
         setLoadingCases(false);
       },
       (err) => {
@@ -172,109 +158,72 @@ export function DashboardPage() {
       }
     );
 
-    return () => {
-      isMounted = false;
-      unsubscribe();
-    };
-  }, [canClientsView]);
+    return () => unsubscribe();
+  }, [canClientsView, branchId]);
 
-  // 3. Total Balance Due + Latest 10 Credit Payments (only if can('ledger', 'view'))
+  // 3. Total Balance Due + Latest 10 Credit Payments (scoped by branchId)
   useEffect(() => {
-    if (!canLedgerView) {
+    if (!canLedgerView || !branchId) {
+      setTotalBalanceDue(0);
+      setRecentPayments([]);
       setLoadingLedger(false);
       return;
     }
 
     setLoadingLedger(true);
-    let balanceLoaded = false;
-    let paymentsLoaded = false;
 
-    const markReady = () => {
-      if (balanceLoaded && paymentsLoaded) {
-        setLoadingLedger(false);
-      }
-    };
+    const ledgerQuery = query(
+      collection(db, 'ledger'),
+      where('branchId', '==', branchId)
+    );
 
-    const balanceQuery = query(collection(db, 'ledger'), limit(1000));
-    const unsubBalance = onSnapshot(
-      balanceQuery,
+    const unsubLedger = onSnapshot(
+      ledgerQuery,
       (snapshot) => {
         let netBalance = 0;
+        const creditEntries: LedgerEntryRecord[] = [];
+
         for (const docSnap of snapshot.docs) {
-          const data = docSnap.data() as Partial<LedgerEntryRecord>;
-          const amount = Number(data.amount) || 0;
-          if (data.type === 'Debit') {
+          const item: LedgerEntryRecord = {
+            id: docSnap.id,
+            ...(docSnap.data() as Omit<LedgerEntryRecord, 'id'>),
+          };
+          const amount = Number(item.amount) || 0;
+          if (item.type === 'Debit') {
             netBalance += amount;
-          } else if (data.type === 'Credit') {
+          } else if (item.type === 'Credit') {
             netBalance -= amount;
+            creditEntries.push(item);
           }
         }
+
+        creditEntries.sort((a, b) => {
+          const dateCompare = (b.date || '').localeCompare(a.date || '');
+          if (dateCompare !== 0) return dateCompare;
+          return getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt);
+        });
+
         setTotalBalanceDue(netBalance);
-        balanceLoaded = true;
-        markReady();
+        setRecentPayments(creditEntries.slice(0, 10));
+        setLoadingLedger(false);
       },
       (err) => {
         try {
           handleFirestoreError(err, OperationType.LIST, 'ledger');
         } catch {
           setErrorMsg('Unable to load ledger balance. Please check your permissions.');
-          balanceLoaded = true;
-          markReady();
+          setLoadingLedger(false);
         }
       }
     );
 
-    // Filter by type == 'Credit' with a bounded limit and sort client-side (no composite index needed)
-    const creditsQuery = query(
-      collection(db, 'ledger'),
-      where('type', '==', 'Credit'),
-      limit(100)
-    );
-    const unsubCredits = onSnapshot(
-      creditsQuery,
-      (snapshot) => {
-        const list: LedgerEntryRecord[] = snapshot.docs.map((docSnap) => ({
-          id: docSnap.id,
-          ...(docSnap.data() as Omit<LedgerEntryRecord, 'id'>),
-        }));
+    return () => unsubLedger();
+  }, [canLedgerView, branchId]);
 
-        list.sort((a, b) => {
-          const dateCompare = (b.date || '').localeCompare(a.date || '');
-          if (dateCompare !== 0) return dateCompare;
-          const aTime =
-            a.createdAt && typeof a.createdAt.toDate === 'function'
-              ? a.createdAt.toDate().getTime()
-              : 0;
-          const bTime =
-            b.createdAt && typeof b.createdAt.toDate === 'function'
-              ? b.createdAt.toDate().getTime()
-              : 0;
-          return bTime - aTime;
-        });
-
-        setRecentPayments(list.slice(0, 10));
-        paymentsLoaded = true;
-        markReady();
-      },
-      (err) => {
-        try {
-          handleFirestoreError(err, OperationType.LIST, 'ledger');
-        } catch {
-          paymentsLoaded = true;
-          markReady();
-        }
-      }
-    );
-
-    return () => {
-      unsubBalance();
-      unsubCredits();
-    };
-  }, [canLedgerView]);
-
-  // 4. Recent Activity Log (ONLY for super admins)
+  // 4. Recent Activity Log (ONLY for super admins, scoped by branchId)
   useEffect(() => {
-    if (!isSuperAdmin) {
+    if (!isSuperAdmin || !branchId) {
+      setRecentActivity([]);
       setLoadingActivity(false);
       return;
     }
@@ -282,8 +231,8 @@ export function DashboardPage() {
     setLoadingActivity(true);
     const logQuery = query(
       collection(db, 'activityLog'),
-      orderBy('createdAt', 'desc'),
-      limit(10)
+      where('branchId', '==', branchId),
+      limit(100)
     );
 
     const unsubscribe = onSnapshot(
@@ -293,7 +242,10 @@ export function DashboardPage() {
           id: docSnap.id,
           ...(docSnap.data() as Omit<ActivityLogRecord, 'id'>),
         }));
-        setRecentActivity(items);
+        items.sort(
+          (a, b) => getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt)
+        );
+        setRecentActivity(items.slice(0, 10));
         setLoadingActivity(false);
       },
       (err) => {
@@ -306,7 +258,7 @@ export function DashboardPage() {
     );
 
     return () => unsubscribe();
-  }, [isSuperAdmin]);
+  }, [isSuperAdmin, branchId]);
 
   const clientsById = useMemo(() => {
     const map: Record<string, ClientRecord> = {};

@@ -1,5 +1,6 @@
 import { Readable } from 'stream';
 import {
+  authorizeBranchAccess,
   authorizeDocumentAction,
   enforceSameOrigin,
   isValidFirestoreId,
@@ -139,6 +140,26 @@ export default async function handler(req, res) {
     return;
   }
 
+  // Required branch ID header resolved server-side from profiles/{email} and branches/{branchId}
+  const branchId = String(req.headers['x-branch-id'] || '').trim();
+  const branchAccess = await authorizeBranchAccess({
+    auth,
+    branchId,
+    requireSuperAdmin: false,
+    res,
+  });
+  if (!branchAccess) return;
+
+  const sanitizedBranchFolderName = sanitizeDriveName(
+    branchAccess.rawDriveFolderName
+  );
+  if (!sanitizedBranchFolderName) {
+    sendJson(res, 400, {
+      error: 'Selected branch has no valid Google Drive folder name.',
+    });
+    return;
+  }
+
   // Optional family group headers
   const rawFamilyId = req.headers['x-family-id'];
   const familyId =
@@ -197,7 +218,8 @@ export default async function handler(req, res) {
         sanitizedClientName,
         sanitizedCategory,
         familyId,
-        sanitizedFamilyName
+        sanitizedFamilyName,
+        sanitizedBranchFolderName
       );
 
       return runWithFolderLock(folderId, async () => {

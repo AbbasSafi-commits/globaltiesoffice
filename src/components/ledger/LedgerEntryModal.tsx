@@ -7,6 +7,7 @@ import {
   serverTimestamp,
   updateDoc,
 } from 'firebase/firestore';
+import { useBranch } from '../../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import {
   formatPkr,
@@ -40,6 +41,8 @@ export function LedgerEntryModal({
   onSuccess,
   onError,
 }: LedgerEntryModalProps) {
+  const { currentBranch } = useBranch();
+  const resolvedBranchId = existingEntry?.branchId || currentBranch?.id || '';
   const isEditMode = Boolean(existingEntry);
 
   const [date, setDate] = useState(existingEntry?.date || getTodayDateInput());
@@ -111,6 +114,7 @@ export function LedgerEntryModal({
           action: 'updated_ledger_entry',
           clientId,
           targetId: existingEntry.id,
+          branchId: resolvedBranchId || undefined,
           details: `Updated ${type} entry (${formatPkr(payloadBase.amount)}) - "${cleanDescription}" for "${clientName}"`,
         });
 
@@ -120,6 +124,7 @@ export function LedgerEntryModal({
         try {
           const docRef = await addDoc(collection(db, 'ledger'), {
             ...payloadBase,
+            ...(resolvedBranchId ? { branchId: resolvedBranchId } : {}),
             createdAt: serverTimestamp(),
             createdBy: currentUserEmail.toLowerCase(),
           });
@@ -133,6 +138,7 @@ export function LedgerEntryModal({
           action: 'added_ledger_entry',
           clientId,
           targetId: createdId,
+          branchId: resolvedBranchId || undefined,
           details: `Added ${type} entry (${formatPkr(payloadBase.amount)}) - "${cleanDescription}" for "${clientName}"`,
         });
 

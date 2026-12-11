@@ -156,6 +156,7 @@ export async function logBrowseActivity(params: {
   action: 'opened_website' | 'added_website' | 'updated_website' | 'deleted_website';
   websiteName: string;
   targetId?: string;
+  branchId?: string;
   details: string;
 }): Promise<void> {
   await addDoc(collection(db, 'activityLog'), {
@@ -164,6 +165,7 @@ export async function logBrowseActivity(params: {
     module: 'browse',
     websiteName: params.websiteName,
     targetId: params.targetId || '',
+    ...(params.branchId ? { branchId: params.branchId } : {}),
     details: params.details,
     createdAt: serverTimestamp(),
   });

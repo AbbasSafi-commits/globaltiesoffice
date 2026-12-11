@@ -6,6 +6,7 @@ interface LogPermissionEventParams {
   action: 'invited_user' | 'updated_permissions' | 'disabled_user' | 'enabled_user' | 'deleted_user';
   targetEmail: string;
   details: string;
+  branchId?: string;
 }
 
 /**
@@ -16,6 +17,7 @@ export async function logPermissionActivity({
   action,
   targetEmail,
   details,
+  branchId,
 }: LogPermissionEventParams): Promise<void> {
   try {
     await addDoc(collection(db, 'activityLog'), {
@@ -24,6 +26,7 @@ export async function logPermissionActivity({
       module: 'permissions',
       targetEmail: targetEmail.toLowerCase(),
       details,
+      ...(branchId ? { branchId } : {}),
       createdAt: serverTimestamp(),
     });
   } catch (err) {

@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { useBranch } from '../../context/BranchContext';
 import { ClientRecord } from '../clients/clientTypes';
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { LoginFormModal } from './LoginFormModal';
@@ -64,6 +65,8 @@ export function ClientLoginsPopover({
   onSuccess,
   onError,
 }: ClientLoginsPopoverProps) {
+  const { currentBranch } = useBranch();
+  const branchId = client.branchId || currentBranch?.id || '';
   const [logins, setLogins] = useState<PortalLoginRecord[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -86,18 +89,19 @@ export function ClientLoginsPopover({
   // Subscribe to this single client's logins ONLY while the popover is mounted
   useEffect(() => {
     setLoading(true);
-    const loginsQuery = query(
-      collection(db, 'portalLogins'),
-      where('clientId', '==', client.id)
-    );
+    const loginsQuery = branchId
+      ? query(collection(db, 'portalLogins'), where('branchId', '==', branchId))
+      : query(collection(db, 'portalLogins'), where('clientId', '==', client.id));
 
     const unsubscribe = onSnapshot(
       loginsQuery,
       (snapshot) => {
-        const items: PortalLoginRecord[] = snapshot.docs.map((docSnap) => ({
-          id: docSnap.id,
-          ...(docSnap.data() as Omit<PortalLoginRecord, 'id'>),
-        }));
+        const items: PortalLoginRecord[] = snapshot.docs
+          .map((docSnap) => ({
+            id: docSnap.id,
+            ...(docSnap.data() as Omit<PortalLoginRecord, 'id'>),
+          }))
+          .filter((item) => !branchId || item.clientId === client.id);
 
         items.sort((a, b) => {
           const aTime =
@@ -125,7 +129,7 @@ export function ClientLoginsPopover({
     );
 
     return () => unsubscribe();
-  }, [client.id, onError]);
+  }, [client.id, branchId, onError]);
 
   // Compute viewport-clamped anchored position around the clicked table cell
   useLayoutEffect(() => {
@@ -258,6 +262,7 @@ export function ClientLoginsPopover({
         clientId: client.id,
         websiteName: login.departmentName,
         targetId: login.id,
+        branchId,
         details: `Revealed credentials for "${login.departmentName}" (${client.name})`,
       });
     } catch {
@@ -283,6 +288,7 @@ export function ClientLoginsPopover({
         clientId: client.id,
         websiteName: login.departmentName,
         targetId: login.id,
+        branchId,
         details: `Copied login ID for "${login.departmentName}" (${client.name})`,
       });
     } catch {
@@ -309,6 +315,7 @@ export function ClientLoginsPopover({
         clientId: client.id,
         websiteName: login.departmentName,
         targetId: login.id,
+        branchId,
         details: `Copied password for "${login.departmentName}" (${client.name})`,
       });
     } catch {
@@ -326,6 +333,7 @@ export function ClientLoginsPopover({
         clientId: client.id,
         websiteName: login.departmentName,
         targetId: login.id,
+        branchId,
         details: `Opened portal link "${login.departmentName}" for client "${client.name}"`,
       });
     } catch {
@@ -343,6 +351,7 @@ export function ClientLoginsPopover({
         await commitPortalLoginMutation({
           mode: 'delete',
           clientId: client.id,
+          branchId: branchId || undefined,
           loginId: deletingLogin.id,
           canSyncClientSummary,
         });
@@ -356,6 +365,7 @@ export function ClientLoginsPopover({
         clientId: client.id,
         websiteName: deletingLogin.departmentName,
         targetId: deletingLogin.id,
+        branchId,
         details: `Deleted portal login "${deletingLogin.departmentName}" for client "${client.name}"`,
       });
 

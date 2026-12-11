@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { AlertCircle, ArrowLeft, CheckCircle2, Pencil, Phone, Users, X } from 'lucide-react';
-import { collection, doc, onSnapshot } from 'firebase/firestore';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import {
+  AlertCircle,
+  ArrowLeft,
+  ArrowRightLeft,
+  CheckCircle2,
+  Pencil,
+  Phone,
+  Users,
+  X,
+} from 'lucide-react';
+import { collection, doc, onSnapshot, query, where } from 'firebase/firestore';
 import { ClientAvatar } from '../components/clients/ClientAvatar';
 import { ClientBusinessTab } from '../components/clients/ClientBusinessTab';
 import { ClientDetailsTab } from '../components/clients/ClientDetailsTab';
@@ -23,10 +32,12 @@ import {
   deleteFamilyGroup,
   renameFamilyGroup,
 } from '../components/clients/familyUtils';
+import { MoveClientBranchModal } from '../components/clients/MoveClientBranchModal';
 import { ClientDocumentsTab } from '../components/documents/ClientDocumentsTab';
 import { ClientLedgerTab } from '../components/ledger/ClientLedgerTab';
 import { ClientLoginsTab } from '../components/logins/ClientLoginsTab';
 import { useAuth } from '../context/AuthContext';
+import { useBranch } from '../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 
 type ProfileTabKey =
@@ -70,8 +81,12 @@ function getInitials(name: string): string {
  */
 export function ClientProfilePage() {
   const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { profile, can } = useAuth();
+  const { profile, can, isSuperAdmin } = useAuth();
+  const { currentBranch, accessibleBranches } = useBranch();
+  const branchId = currentBranch?.id || '';
+  const branchFolderName = currentBranch?.driveFolderName || '';
   const currentUserEmail = (profile?.email || '').toLowerCase();
 
   const canEditClient = can('clients', 'edit');
@@ -91,6 +106,7 @@ export function ClientProfilePage() {
   const [notFound, setNotFound] = useState(false);
   const [activeTab, setActiveTab] = useState<ProfileTabKey>(initialTabParam || 'details');
   const [showEditModal, setShowEditModal] = useState(false);
+  const [showMoveBranchModal, setShowMoveBranchModal] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const showToast = useCallback((type: 'success' | 'error', message: string) => {
@@ -104,7 +120,8 @@ export function ClientProfilePage() {
   }, [toast]);
 
   useEffect(() => {
-    if (!id) {
+    if (!id || !branchId) {
+      setClient(null);
       setNotFound(true);
       setLoading(false);
       return;
@@ -121,11 +138,17 @@ export function ClientProfilePage() {
           setClient(null);
           setNotFound(true);
         } else {
-          setClient({
+          const record: ClientRecord = {
             id: snap.id,
             ...(snap.data() as Omit<ClientRecord, 'id'>),
-          });
-          setNotFound(false);
+          };
+          if ((record.branchId || '') !== branchId) {
+            setClient(null);
+            setNotFound(true);
+          } else {
+            setClient(record);
+            setNotFound(false);
+          }
         }
         setLoading(false);
       },
@@ -140,12 +163,20 @@ export function ClientProfilePage() {
     );
 
     return () => unsubscribe();
-  }, [id, showToast]);
+  }, [id, branchId, showToast]);
 
-  // Subscribe non-blockingly to familyGroups
+  // Subscribe non-blockingly to branch familyGroups
   useEffect(() => {
-    const unsubscribe = onSnapshot(
+    setFamilyGroups([]);
+    if (!branchId) return;
+
+    const familiesQuery = query(
       collection(db, 'familyGroups'),
+      where('branchId', '==', branchId)
+    );
+
+    const unsubscribe = onSnapshot(
+      familiesQuery,
       (snapshot) => {
         const list: FamilyGroupRecord[] = snapshot.docs.map((docSnap) => ({
           id: docSnap.id,
@@ -158,7 +189,7 @@ export function ClientProfilePage() {
       }
     );
     return () => unsubscribe();
-  }, []);
+  }, [branchId]);
 
   const currentFamily = client?.familyId
     ? familyGroups.find((f) => f.id === client.familyId) || null
@@ -192,6 +223,8 @@ export function ClientProfilePage() {
         nextFamilyId: cleanNextId,
         nextFamilyName,
         nextFamilyRole: cleanNextRole,
+        branchId,
+        branchFolderName,
         currentUserEmail,
         canMoveDriveFolder,
       });
@@ -262,9 +295,11 @@ export function ClientProfilePage() {
         </Link>
 
         <div className="bg-white border border-slate-200 rounded-xl p-10 text-center shadow-xs">
-          <h1 className="text-lg font-semibold text-slate-900">Client not found</h1>
+          <h1 className="text-lg font-semibold text-slate-900">
+            Client not found in this branch
+          </h1>
           <p className="mt-1.5 text-sm text-slate-500">
-            This client record may have been deleted or the link is invalid.
+            This client record may belong to another branch, have been deleted, or the link is invalid.
           </p>
           <Link
             to="/clients"
@@ -276,6 +311,10 @@ export function ClientProfilePage() {
       </div>
     );
   }
+
+  const targetBranches = accessibleBranches.filter(
+    (b) => b.isActive && b.id !== branchId
+  );
 
   return (
     <div className="space-y-6">
@@ -333,15 +372,30 @@ export function ClientProfilePage() {
             </div>
           </div>
 
-          {canEditClient && (
-            <button
-              type="button"
-              onClick={() => setShowEditModal(true)}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto shadow-xs cursor-pointer"
-            >
-              <Pencil className="h-4 w-4 text-slate-500" aria-hidden="true" />
-              <span>Edit</span>
-            </button>
+          {(canEditClient || (isSuperAdmin && currentBranch)) && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-auto">
+              {isSuperAdmin && currentBranch && (
+                <button
+                  type="button"
+                  onClick={() => setShowMoveBranchModal(true)}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shadow-xs cursor-pointer"
+                >
+                  <ArrowRightLeft className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                  <span>Move to another branch</span>
+                </button>
+              )}
+
+              {canEditClient && (
+                <button
+                  type="button"
+                  onClick={() => setShowEditModal(true)}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 transition-colors whitespace-nowrap shadow-xs cursor-pointer"
+                >
+                  <Pencil className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                  <span>Edit</span>
+                </button>
+              )}
+            </div>
           )}
         </div>
 
@@ -363,8 +417,12 @@ export function ClientProfilePage() {
                   void handleHeaderFamilyChange(nextId, nextRole);
                 }}
                 onCreateFamily={async (newName) => {
+                  if (!branchId) {
+                    throw new Error('Select a branch before creating a family group.');
+                  }
                   const created = await createFamilyGroup({
                     familyName: newName,
+                    branchId,
                     currentUserEmail,
                   });
                   setFamilyGroups((prev) =>
@@ -502,6 +560,7 @@ export function ClientProfilePage() {
               familyId: renamingFamily.id,
               oldName: renamingFamily.familyName,
               newName,
+              branchId,
               currentUserEmail,
             });
             showToast('success', `Renamed family to "${newName}".`);
@@ -517,6 +576,8 @@ export function ClientProfilePage() {
             const result = await deleteFamilyGroup({
               familyId: deletingFamily.id,
               familyName: deletingFamily.familyName,
+              branchId,
+              branchFolderName,
               currentUserEmail,
               canMoveDriveFolder,
             });
@@ -525,6 +586,25 @@ export function ClientProfilePage() {
               `Deleted family "${deletingFamily.familyName}" (${result.unlinkedCount} unlinked).`
             );
           }}
+        />
+      )}
+
+      {showMoveBranchModal && isSuperAdmin && currentBranch && (
+        <MoveClientBranchModal
+          client={client}
+          currentBranch={currentBranch}
+          targetBranches={targetBranches}
+          currentUserEmail={currentUserEmail}
+          canMoveDriveFolder={canMoveDriveFolder}
+          onClose={() => setShowMoveBranchModal(false)}
+          onMoved={(_targetBranch, toastResult) => {
+            setShowMoveBranchModal(false);
+            navigate('/clients', {
+              replace: true,
+              state: { toast: toastResult },
+            });
+          }}
+          onError={(msg) => showToast('error', msg)}
         />
       )}
 

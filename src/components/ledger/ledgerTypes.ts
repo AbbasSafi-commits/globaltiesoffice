@@ -20,6 +20,7 @@ export const PAYMENT_METHOD_OPTIONS: PaymentMethod[] = [
 
 export interface LedgerEntryRecord {
   id: string;
+  branchId?: string;
   clientId: string;
   clientName: string;
   date: string; // YYYY-MM-DD
@@ -221,6 +222,7 @@ export async function logLedgerActivity(params: {
   action: 'added_ledger_entry' | 'updated_ledger_entry' | 'deleted_ledger_entry';
   clientId: string;
   targetId: string;
+  branchId?: string;
   details: string;
 }): Promise<void> {
   try {
@@ -230,6 +232,7 @@ export async function logLedgerActivity(params: {
       module: 'ledger',
       clientId: params.clientId,
       targetId: params.targetId,
+      ...(params.branchId ? { branchId: params.branchId } : {}),
       details: params.details,
       createdAt: serverTimestamp(),
     });

@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type * as XLSX from 'xlsx';
+import { useBranch } from '../../context/BranchContext';
 import {
   buildImportPlan,
   DuplicateHandlingMode,
@@ -54,6 +55,8 @@ export function ClientImportModal({
   onImportComplete,
   onError,
 }: ClientImportModalProps) {
+  const { currentBranch } = useBranch();
+  const branchId = currentBranch?.id || '';
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [step, setStep] = useState<ImportStep>('upload');
@@ -176,14 +179,14 @@ export function ClientImportModal({
   };
 
   const handleContinueToPreview = async () => {
-    if (!hasNameMapping || !parsedSheet) return;
+    if (!hasNameMapping || !parsedSheet || !branchId) return;
     setCheckingDuplicates(true);
     setFileError('');
 
     try {
       const [existing, families] = await Promise.all([
-        fetchExistingClientsForDuplicateCheck(),
-        fetchExistingFamiliesForImport(),
+        fetchExistingClientsForDuplicateCheck(branchId),
+        fetchExistingFamiliesForImport(branchId),
       ]);
       setExistingClients(existing);
       setExistingFamilies(families);
@@ -197,7 +200,7 @@ export function ClientImportModal({
   };
 
   const handleExecuteImport = async () => {
-    if (!plan || (plan.createCount === 0 && plan.updateCount === 0)) return;
+    if (!plan || !branchId || (plan.createCount === 0 && plan.updateCount === 0)) return;
     setImporting(true);
     const totalActive = plan.createCount + plan.updateCount;
     setProgress({ completed: 0, total: totalActive });
@@ -206,6 +209,7 @@ export function ClientImportModal({
       const rollback = await executeClientImportBatch({
         plan,
         fileName,
+        branchId,
         currentUserEmail,
         onProgress: (completed, total) => setProgress({ completed, total }),
       });

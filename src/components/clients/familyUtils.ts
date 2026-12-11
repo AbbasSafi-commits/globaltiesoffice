@@ -28,17 +28,22 @@ export function suggestFamilyName(fatherName?: string, clientName?: string): str
 export interface DriveMoveResult {
   moved: boolean;
   reason?: string;
+  familyFolderMoved?: boolean;
 }
 
 /**
- * Calls POST /api/drive-move-client to move an existing client Drive folder
- * between "Global Ties Files" root and a family folder without copying/deleting files.
+ * Calls POST /api/drive-move-client to move an existing client (or whole family)
+ * Drive folder between branch folders and/or family folders under "Global Ties Files".
  */
 export async function moveClientDriveFolderApi(params: {
-  clientId: string;
-  clientName: string;
-  familyId: string;
-  familyName: string;
+  clientId?: string;
+  clientName?: string;
+  familyId?: string;
+  familyName?: string;
+  branchId?: string;
+  toBranchId?: string;
+  moveFamilyFolder?: boolean;
+  branchFolderName?: string;
 }): Promise<DriveMoveResult> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
@@ -53,10 +58,16 @@ export async function moveClientDriveFolderApi(params: {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      clientId: params.clientId,
-      clientName: params.clientName,
-      familyId: params.familyId,
-      familyName: params.familyName,
+      clientId: params.clientId || '',
+      clientName: params.clientName || '',
+      familyId: params.familyId || '',
+      familyName: params.familyName || '',
+      ...(params.branchId ? { branchId: params.branchId } : {}),
+      ...(params.toBranchId ? { toBranchId: params.toBranchId } : {}),
+      ...(params.moveFamilyFolder ? { moveFamilyFolder: true } : {}),
+      ...(params.branchFolderName
+        ? { branchFolderName: params.branchFolderName }
+        : {}),
     }),
   });
 
@@ -73,10 +84,18 @@ export async function moveClientDriveFolderApi(params: {
     throw new Error(message);
   }
 
-  const payload = (await res.json()) as { moved?: boolean; reason?: string };
+  const payload = (await res.json()) as {
+    moved?: boolean;
+    reason?: string;
+    familyFolderMoved?: boolean;
+  };
   return {
     moved: Boolean(payload.moved),
     reason: typeof payload.reason === 'string' ? payload.reason : undefined,
+    familyFolderMoved:
+      typeof payload.familyFolderMoved === 'boolean'
+        ? payload.familyFolderMoved
+        : undefined,
   };
 }
 
@@ -108,6 +127,7 @@ export async function syncFamilyMemberCount(
  */
 export async function createFamilyGroup(params: {
   familyName: string;
+  branchId: string;
   currentUserEmail: string;
 }): Promise<FamilyGroupRecord> {
   const cleanName = params.familyName.trim().slice(0, 100);
@@ -119,6 +139,7 @@ export async function createFamilyGroup(params: {
   let createdId = '';
   try {
     const docRef = await addDoc(collection(db, 'familyGroups'), {
+      branchId: params.branchId,
       familyName: cleanName,
       memberCount: 0,
       createdAt: serverTimestamp(),
@@ -137,6 +158,7 @@ export async function createFamilyGroup(params: {
       action: 'created_family',
       module: 'family_groups',
       targetId: createdId,
+      branchId: params.branchId,
       details: `Created family group "${cleanName}"`,
     });
   } catch {
@@ -145,6 +167,7 @@ export async function createFamilyGroup(params: {
 
   return {
     id: createdId,
+    branchId: params.branchId,
     familyName: cleanName,
     memberCount: 0,
   };
@@ -157,6 +180,7 @@ export async function renameFamilyGroup(params: {
   familyId: string;
   oldName: string;
   newName: string;
+  branchId?: string;
   currentUserEmail: string;
 }): Promise<void> {
   const cleanNewName = params.newName.trim().slice(0, 100);
@@ -181,6 +205,7 @@ export async function renameFamilyGroup(params: {
       action: 'renamed_family',
       module: 'family_groups',
       targetId: params.familyId,
+      branchId: params.branchId,
       details: `Renamed family "${params.oldName}" to "${cleanNewName}"`,
     });
   } catch {
@@ -190,27 +215,41 @@ export async function renameFamilyGroup(params: {
 
 /**
  * Deletes a family group document and unlinks all member clients (`familyId` & `familyRole` cleared)
- * without deleting any clients or files. Also moves existing Drive folders back to root if permitted.
+ * without deleting any clients or files. Also moves existing Drive folders back to branch folder if permitted.
  */
 export async function deleteFamilyGroup(params: {
   familyId: string;
   familyName: string;
+  branchId?: string;
+  branchFolderName?: string;
   currentUserEmail: string;
   canMoveDriveFolder: boolean;
 }): Promise<{ unlinkedCount: number; driveMovedCount: number; driveMoveErrors: number }> {
-  const { familyId, familyName, currentUserEmail, canMoveDriveFolder } = params;
+  const {
+    familyId,
+    familyName,
+    branchId,
+    branchFolderName,
+    currentUserEmail,
+    canMoveDriveFolder,
+  } = params;
   const emailLower = currentUserEmail.toLowerCase();
 
   const membersSnap = await getDocs(
-    query(collection(db, 'clients'), where('familyId', '==', familyId))
+    branchId
+      ? query(collection(db, 'clients'), where('branchId', '==', branchId))
+      : query(collection(db, 'clients'), where('familyId', '==', familyId))
   );
 
-  const memberClients: Array<{ id: string; name: string }> = membersSnap.docs.map(
-    (docSnap) => ({
+  const memberClients: Array<{ id: string; name: string }> = membersSnap.docs
+    .filter((docSnap) => {
+      if (!branchId) return true;
+      return String((docSnap.data() as { familyId?: unknown }).familyId || '') === familyId;
+    })
+    .map((docSnap) => ({
       id: docSnap.id,
       name: String((docSnap.data() as { name?: unknown }).name || 'Client'),
-    })
-  );
+    }));
 
   let batch = writeBatch(db);
   let opsInBatch = 0;
@@ -246,6 +285,7 @@ export async function deleteFamilyGroup(params: {
       action: 'deleted_family',
       module: 'family_groups',
       targetId: familyId,
+      branchId,
       details: `Deleted family group "${familyName}" (unlinked ${memberClients.length} ${
         memberClients.length === 1 ? 'client' : 'clients'
       })`,
@@ -265,6 +305,8 @@ export async function deleteFamilyGroup(params: {
           clientName: member.name,
           familyId: '',
           familyName: '',
+          branchId,
+          branchFolderName,
         });
         if (res.moved) {
           driveMovedCount += 1;
@@ -299,6 +341,8 @@ export async function applyClientFamilyChange(params: {
   nextFamilyId: string;
   nextFamilyName: string;
   nextFamilyRole: string;
+  branchId?: string;
+  branchFolderName?: string;
   currentUserEmail: string;
   canMoveDriveFolder: boolean;
   skipClientDocUpdate?: boolean;
@@ -311,6 +355,8 @@ export async function applyClientFamilyChange(params: {
     nextFamilyId,
     nextFamilyName,
     nextFamilyRole,
+    branchId,
+    branchFolderName,
     currentUserEmail,
     canMoveDriveFolder,
     skipClientDocUpdate = false,
@@ -353,6 +399,7 @@ export async function applyClientFamilyChange(params: {
           action: 'linked_family',
           module: 'family_groups',
           targetId: clientId,
+          branchId,
           details: oldFamilyId
             ? `Moved "${clientName}" from "${oldFamilyName || oldFamilyId}" to "${nextFamilyName}"${roleSuffix}`
             : `Linked "${clientName}" to family "${nextFamilyName}"${roleSuffix}`,
@@ -363,6 +410,7 @@ export async function applyClientFamilyChange(params: {
           action: 'unlinked_family',
           module: 'family_groups',
           targetId: clientId,
+          branchId,
           details: `Removed "${clientName}" from family "${oldFamilyName || oldFamilyId}"`,
         });
       }
@@ -377,13 +425,15 @@ export async function applyClientFamilyChange(params: {
           clientName,
           familyId: nextFamilyId,
           familyName: nextFamilyName,
+          branchId,
+          branchFolderName,
         });
         if (moveResult.moved) {
           return {
             driveStatus: 'moved',
             driveMessage: nextFamilyId
               ? `Moved Drive folder into "${nextFamilyName}".`
-              : 'Moved Drive folder back to main folder.',
+              : 'Moved Drive folder back to branch folder.',
           };
         }
         if (moveResult.reason === 'already_in_target') {

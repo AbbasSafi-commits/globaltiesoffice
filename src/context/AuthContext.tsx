@@ -32,8 +32,21 @@ export interface StaffProfile {
   fullName: string;
   role: 'super_admin' | 'admin' | 'staff' | string;
   isActive: boolean;
+  branches?: string[];
   permissions?: PermissionsMap;
   createdAt?: unknown;
+}
+
+const SESSION_BRANCH_ID_KEY = 'gt_selected_branch_id';
+const SESSION_BRANCH_UID_KEY = 'gt_selected_branch_uid';
+
+function clearStoredBranchSelection(): void {
+  try {
+    sessionStorage.removeItem(SESSION_BRANCH_ID_KEY);
+    sessionStorage.removeItem(SESSION_BRANCH_UID_KEY);
+  } catch {
+    // Ignore storage unavailability
+  }
 }
 
 interface AuthContextValue {
@@ -88,6 +101,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!isMounted) return;
 
       if (!firebaseUser) {
+        clearStoredBranchSelection();
         setUser(null);
         setProfile(null);
         setAccessDenied(false);
@@ -209,6 +223,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signOut = useCallback(async () => {
     setAuthError(null);
+    clearStoredBranchSelection();
     try {
       await firebaseSignOut(auth);
       setUser(null);

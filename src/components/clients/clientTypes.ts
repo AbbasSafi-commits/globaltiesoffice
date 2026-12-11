@@ -61,6 +61,7 @@ export type FamilyRole = (typeof FAMILY_ROLE_OPTIONS)[number];
 
 export interface FamilyGroupRecord {
   id: string;
+  branchId?: string;
   familyName: string;
   memberCount: number;
   createdAt?: { toDate?: () => Date } | null;
@@ -71,6 +72,7 @@ export interface FamilyGroupRecord {
 
 export interface ClientRecord {
   id: string;
+  branchId?: string;
   name: string;
   nameLower: string;
   fatherName: string;
@@ -106,6 +108,7 @@ export interface ClientRecord {
 
 export interface BusinessDetailsRecord {
   clientId: string;
+  branchId?: string;
   businessName: string;
   businessCategory: string;
   incNo: string;
@@ -119,6 +122,7 @@ export interface BusinessDetailsRecord {
 
 export interface CaseRecord {
   id: string;
+  branchId?: string;
   clientId: string;
   department?: string;
   subCategory?: string;
@@ -216,6 +220,7 @@ export async function logClientActivity(params: {
     | 'added_client'
     | 'updated_client'
     | 'deleted_client'
+    | 'moved_client_branch'
     | 'imported_clients'
     | 'undid_client_import'
     | 'added_business_details'
@@ -230,6 +235,7 @@ export async function logClientActivity(params: {
     | 'unlinked_family';
   module?: 'clients' | 'business_details' | 'family_groups';
   targetId: string;
+  branchId?: string;
   details: string;
 }): Promise<void> {
   try {
@@ -238,6 +244,7 @@ export async function logClientActivity(params: {
       action: params.action,
       module: params.module ?? 'clients',
       targetId: params.targetId,
+      ...(params.branchId ? { branchId: params.branchId } : {}),
       details: params.details,
       createdAt: serverTimestamp(),
     });

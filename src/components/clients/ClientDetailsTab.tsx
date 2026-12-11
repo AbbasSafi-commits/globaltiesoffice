@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, ChevronRight, Users } from 'lucide-react';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { useBranch } from '../../context/BranchContext';
 import { db } from '../../lib/firebase';
 import { ClientAvatar } from './ClientAvatar';
 import { ClientRecord, formatClientDate, getExpiryWarning } from './clientTypes';
@@ -56,6 +57,8 @@ function ReadOnlyField({
  * Family members card (when assigned to a family), and notes metadata.
  */
 export function ClientDetailsTab({ client, familyName }: ClientDetailsTabProps) {
+  const { currentBranch } = useBranch();
+  const branchId = client.branchId || currentBranch?.id || '';
   const cnicWarning = getExpiryWarning(client.cnicExpiryDate);
   const passportWarning = getExpiryWarning(client.passportExpiryDate);
   const [familyMembers, setFamilyMembers] = useState<ClientRecord[]>([]);
@@ -70,10 +73,9 @@ export function ClientDetailsTab({ client, familyName }: ClientDetailsTabProps) 
     }
 
     setLoadingMembers(true);
-    const membersQuery = query(
-      collection(db, 'clients'),
-      where('familyId', '==', famId)
-    );
+    const membersQuery = branchId
+      ? query(collection(db, 'clients'), where('branchId', '==', branchId))
+      : query(collection(db, 'clients'), where('familyId', '==', famId));
 
     const unsubscribe = onSnapshot(
       membersQuery,
@@ -81,9 +83,11 @@ export function ClientDetailsTab({ client, familyName }: ClientDetailsTabProps) 
         const others: ClientRecord[] = [];
         for (const docSnap of snapshot.docs) {
           if (docSnap.id === client.id) continue;
+          const data = docSnap.data() as Omit<ClientRecord, 'id'>;
+          if (branchId && (data.familyId || '').trim() !== famId) continue;
           others.push({
             id: docSnap.id,
-            ...(docSnap.data() as Omit<ClientRecord, 'id'>),
+            ...data,
           });
         }
         others.sort((a, b) => a.name.localeCompare(b.name));
@@ -97,7 +101,7 @@ export function ClientDetailsTab({ client, familyName }: ClientDetailsTabProps) 
     );
 
     return () => unsubscribe();
-  }, [client.familyId, client.id]);
+  }, [client.familyId, client.id, branchId]);
 
   return (
     <div className="space-y-6">

@@ -14,6 +14,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { ClientRecord } from '../clients/clientTypes';
+import { useBranch } from '../../context/BranchContext';
 import { DocumentPreviewModal } from './DocumentPreviewModal';
 import {
   deleteDocumentRecord,
@@ -60,6 +61,9 @@ export function DocumentListSection({
   onSuccess,
   onError,
 }: DocumentListSectionProps) {
+  const { currentBranch } = useBranch();
+  const branchId = currentBranch?.id || '';
+
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('All');
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
@@ -149,6 +153,7 @@ export function DocumentListSection({
           action: 'viewed_document',
           clientId: item.clientId,
           targetId: item.id,
+          branchId: item.branchId || branchId || undefined,
           details: `Viewed "${item.fileName}" (${item.category}) for "${clientLabel}"`,
         });
       } catch {
@@ -183,6 +188,7 @@ export function DocumentListSection({
           action: 'downloaded_document',
           clientId: item.clientId,
           targetId: item.id,
+          branchId: item.branchId || branchId || undefined,
           details: `Downloaded "${item.fileName}" (${item.category}) for "${clientLabel}"`,
         });
       } catch {
@@ -213,6 +219,7 @@ export function DocumentListSection({
           action: 'deleted_document',
           clientId: deletingDoc.clientId,
           targetId: deletingDoc.id,
+          branchId: deletingDoc.branchId || branchId || undefined,
           details: `Deleted "${deletingDoc.fileName}" (${deletingDoc.category}) for "${clientLabel}"`,
         });
       } catch {

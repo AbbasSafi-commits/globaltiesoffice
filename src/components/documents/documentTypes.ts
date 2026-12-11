@@ -45,6 +45,7 @@ const JPEG_COMPRESSION_QUALITY = 0.8;
 
 export interface DocumentRecord {
   id: string;
+  branchId?: string;
   clientId: string;
   clientName?: string;
   fileName: string;
@@ -324,10 +325,15 @@ export async function uploadFileToDriveApi(params: {
   clientId: string;
   clientName: string;
   category: string;
+  branchId: string;
   familyId?: string;
   familyName?: string;
   onProgress?: (percent: number) => void;
 }): Promise<{ driveFileId: string; size: number; savedName: string }> {
+  if (!params.branchId || !params.branchId.trim()) {
+    throw new Error('An active branch is required to upload documents.');
+  }
+
   const token = await getCurrentFirebaseIdToken();
 
   return new Promise((resolve, reject) => {
@@ -335,6 +341,7 @@ export async function uploadFileToDriveApi(params: {
     xhr.open('POST', '/api/drive-upload', true);
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
     xhr.setRequestHeader('Content-Type', params.fileType || 'application/octet-stream');
+    xhr.setRequestHeader('x-branch-id', params.branchId.trim());
     xhr.setRequestHeader('x-file-name', encodeURIComponent(params.fileName));
     xhr.setRequestHeader('x-file-type', params.fileType);
     xhr.setRequestHeader('x-client-id', params.clientId);
@@ -640,6 +647,7 @@ export async function logDocumentActivity(params: {
   action: DocumentActivityAction;
   clientId: string;
   targetId: string;
+  branchId?: string;
   details: string;
 }): Promise<void> {
   try {
@@ -649,6 +657,7 @@ export async function logDocumentActivity(params: {
       module: 'documents',
       clientId: params.clientId,
       targetId: params.targetId,
+      ...(params.branchId ? { branchId: params.branchId } : {}),
       details: params.details,
       createdAt: serverTimestamp(),
     });

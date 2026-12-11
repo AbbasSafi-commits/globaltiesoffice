@@ -31,6 +31,16 @@ export interface DriveMoveResult {
   familyFolderMoved?: boolean;
 }
 
+export class DriveMoveApiError extends Error {
+  step?: string;
+
+  constructor(message: string, step?: string) {
+    super(message);
+    this.name = 'DriveMoveApiError';
+    this.step = step;
+  }
+}
+
 /**
  * Calls POST /api/drive-move-client to move an existing client (or whole family)
  * Drive folder between branch folders and/or family folders under "Global Ties Files".
@@ -47,7 +57,10 @@ export async function moveClientDriveFolderApi(params: {
 }): Promise<DriveMoveResult> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
-    throw new Error('You must be signed in to update Drive folders.');
+    throw new DriveMoveApiError(
+      'You must be signed in to update Drive folders.',
+      'auth'
+    );
   }
 
   const token = await currentUser.getIdToken();
@@ -72,16 +85,21 @@ export async function moveClientDriveFolderApi(params: {
   });
 
   if (!res.ok) {
-    let message = `Could not move Google Drive folder (HTTP ${res.status}).`;
+    let rawError = `Could not move Google Drive folder (HTTP ${res.status}).`;
+    let step: string | undefined;
     try {
-      const data = (await res.json()) as { error?: unknown };
+      const data = (await res.json()) as { error?: unknown; step?: unknown };
       if (typeof data?.error === 'string' && data.error.trim()) {
-        message = data.error.trim();
+        rawError = data.error.trim();
+      }
+      if (typeof data?.step === 'string' && data.step.trim()) {
+        step = data.step.trim();
       }
     } catch {
       // Ignore non-JSON error body
     }
-    throw new Error(message);
+    const formatted = step ? `[${step}] ${rawError}` : rawError;
+    throw new DriveMoveApiError(formatted, step);
   }
 
   const payload = (await res.json()) as {

@@ -1,16 +1,19 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowLeft,
   ArrowRightLeft,
   CheckCircle2,
+  FolderSync,
+  Loader2,
+  MoreVertical,
   Pencil,
   Phone,
   Users,
   X,
 } from 'lucide-react';
-import { collection, doc, onSnapshot, query, where } from 'firebase/firestore';
+import { collection, doc, getDoc, onSnapshot, query, where } from 'firebase/firestore';
 import { ClientAvatar } from '../components/clients/ClientAvatar';
 import { ClientBusinessTab } from '../components/clients/ClientBusinessTab';
 import { ClientDetailsTab } from '../components/clients/ClientDetailsTab';
@@ -30,6 +33,7 @@ import {
   applyClientFamilyChange,
   createFamilyGroup,
   deleteFamilyGroup,
+  moveClientDriveFolderApi,
   renameFamilyGroup,
 } from '../components/clients/familyUtils';
 import { MoveClientBranchModal } from '../components/clients/MoveClientBranchModal';
@@ -107,6 +111,9 @@ export function ClientProfilePage() {
   const [activeTab, setActiveTab] = useState<ProfileTabKey>(initialTabParam || 'details');
   const [showEditModal, setShowEditModal] = useState(false);
   const [showMoveBranchModal, setShowMoveBranchModal] = useState(false);
+  const [showProfileMenu, setShowProfileMenu] = useState(false);
+  const [retryingDriveMove, setRetryingDriveMove] = useState(false);
+  const profileMenuRef = useRef<HTMLDivElement>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const showToast = useCallback((type: 'success' | 'error', message: string) => {
@@ -118,6 +125,27 @@ export function ClientProfilePage() {
     const timer = window.setTimeout(() => setToast(null), 5000);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  useEffect(() => {
+    if (!showProfileMenu) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (
+        profileMenuRef.current &&
+        !profileMenuRef.current.contains(e.target as Node)
+      ) {
+        setShowProfileMenu(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowProfileMenu(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [showProfileMenu]);
 
   useEffect(() => {
     if (!id || !branchId) {
@@ -253,6 +281,66 @@ export function ClientProfilePage() {
       );
     } finally {
       setSavingFamily(false);
+    }
+  };
+
+  const handleRetryDriveMove = async () => {
+    if (!client || !currentBranch || !isSuperAdmin || retryingDriveMove) return;
+    setShowProfileMenu(false);
+    setRetryingDriveMove(true);
+
+    try {
+      let resolvedFamilyId = (client.familyId || '').trim();
+      let resolvedFamilyName = currentFamily?.familyName || '';
+
+      if (resolvedFamilyId && !resolvedFamilyName) {
+        try {
+          const famSnap = await getDoc(doc(db, 'familyGroups', resolvedFamilyId));
+          if (famSnap.exists()) {
+            const famData = famSnap.data() as { familyName?: unknown };
+            resolvedFamilyName =
+              typeof famData.familyName === 'string'
+                ? famData.familyName.trim()
+                : '';
+          }
+        } catch {
+          // Ignore lookup error and omit unresolvable family name
+        }
+        if (!resolvedFamilyName) {
+          resolvedFamilyId = '';
+        }
+      }
+
+      const outcome = await moveClientDriveFolderApi({
+        clientId: client.id,
+        clientName: client.name,
+        familyId: resolvedFamilyId,
+        familyName: resolvedFamilyName,
+        toBranchId: currentBranch.id,
+      });
+
+      if (outcome.moved) {
+        showToast(
+          'success',
+          `Google Drive folder moved to ${currentBranch.name}.`
+        );
+      } else if (outcome.reason === 'already_in_target') {
+        showToast(
+          'success',
+          `Google Drive folder is already in ${currentBranch.name}.`
+        );
+      } else {
+        showToast('success', 'No Drive files to move');
+      }
+    } catch (err) {
+      showToast(
+        'error',
+        err instanceof Error
+          ? `Drive move failed: ${err.message}`
+          : 'Could not move Google Drive folder.'
+      );
+    } finally {
+      setRetryingDriveMove(false);
     }
   };
 
@@ -394,6 +482,46 @@ export function ClientProfilePage() {
                   <Pencil className="h-4 w-4 text-slate-500" aria-hidden="true" />
                   <span>Edit</span>
                 </button>
+              )}
+
+              {isSuperAdmin && currentBranch && (
+                <div className="relative" ref={profileMenuRef}>
+                  <button
+                    type="button"
+                    onClick={() => setShowProfileMenu((prev) => !prev)}
+                    disabled={retryingDriveMove}
+                    aria-haspopup="menu"
+                    aria-expanded={showProfileMenu}
+                    aria-label="Client profile menu"
+                    className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition-colors shadow-xs disabled:opacity-60 cursor-pointer"
+                  >
+                    {retryingDriveMove ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <MoreVertical className="h-4 w-4" aria-hidden="true" />
+                    )}
+                  </button>
+
+                  {showProfileMenu && (
+                    <div
+                      role="menu"
+                      className="absolute right-0 mt-1.5 w-52 rounded-xl border border-slate-200 bg-white py-1.5 shadow-lg z-30"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          void handleRetryDriveMove();
+                        }}
+                        disabled={retryingDriveMove}
+                        className="w-full flex items-center gap-2 px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 cursor-pointer"
+                      >
+                        <FolderSync className="h-3.5 w-3.5 text-primary shrink-0" aria-hidden="true" />
+                        <span>Retry Drive move</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           )}

@@ -239,6 +239,7 @@ export default async function handler(req, res) {
             body: Readable.from(fileBuffer),
           },
           fields: 'id, size, name',
+          supportsAllDrives: true,
         });
 
         return { uploadRes, savedName };
@@ -250,7 +251,7 @@ export default async function handler(req, res) {
       result = await uploadWithStructure();
     } catch (err) {
       // Retry once if a cached folder ID was deleted externally in Drive
-      if (err?.code === 404 || err?.status === 404) {
+      if (err?.code === 404 || err?.status === 404 || err?.cause?.code === 404 || err?.cause?.status === 404) {
         clearDriveFolderCache();
         result = await uploadWithStructure();
       } else {
@@ -273,8 +274,13 @@ export default async function handler(req, res) {
           : fileBuffer.length,
       savedName: result.uploadRes.data?.name || result.savedName,
     });
-  } catch {
-    console.error('Drive upload failed for client document.');
-    sendJson(res, 502, { error: 'Failed to upload file to storage.' });
+  } catch (err) {
+    const step = typeof err?.step === 'string' && err.step ? err.step : 'upload';
+    const message =
+      typeof err?.message === 'string' && err.message.trim()
+        ? err.message.trim()
+        : 'Failed to upload file to storage.';
+    console.error(`[drive-upload] step=${step} clientId=${clientId} error=${message}`);
+    sendJson(res, 502, { error: message, step });
   }
 }

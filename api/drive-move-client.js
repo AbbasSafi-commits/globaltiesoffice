@@ -111,7 +111,12 @@ export default async function handler(req, res) {
       requireSuperAdmin: true,
       res,
     });
-    if (!branchAccess) return;
+    if (!branchAccess) {
+      console.error(
+        `[drive-move-client] step=find_branch clientId=${clientId || 'none'} toBranchId=${toBranchId} error=Branch authorization or lookup failed`
+      );
+      return;
+    }
     targetBranchFolderName = sanitizeDriveName(branchAccess.rawDriveFolderName);
   } else if (currentBranchId) {
     const branchAccess = await authorizeBranchAccess({
@@ -120,7 +125,12 @@ export default async function handler(req, res) {
       requireSuperAdmin: false,
       res,
     });
-    if (!branchAccess) return;
+    if (!branchAccess) {
+      console.error(
+        `[drive-move-client] step=find_branch clientId=${clientId || 'none'} branchId=${currentBranchId} error=Branch authorization or lookup failed`
+      );
+      return;
+    }
     targetBranchFolderName = sanitizeDriveName(branchAccess.rawDriveFolderName);
   } else {
     const rawBranchFolderName =
@@ -128,6 +138,16 @@ export default async function handler(req, res) {
         ? body.branchFolderName.trim()
         : '';
     targetBranchFolderName = sanitizeDriveName(rawBranchFolderName);
+    if (!targetBranchFolderName) {
+      console.error(
+        `[drive-move-client] step=find_branch clientId=${clientId || 'none'} error=Missing destination branch`
+      );
+      sendJson(res, 400, {
+        error: 'Destination branch (toBranchId) is required.',
+        step: 'find_branch',
+      });
+      return;
+    }
   }
 
   try {
@@ -172,8 +192,18 @@ export default async function handler(req, res) {
           : {}),
       ...(familyMoveResult ? { familyFolderMoved: familyMoveResult.moved } : {}),
     });
-  } catch {
-    console.error('Failed to move client Drive folder.');
-    sendJson(res, 502, { error: 'Failed to move client Drive folder.' });
+  } catch (err) {
+    const step =
+      typeof err?.step === 'string' && err.step ? err.step : 'move';
+    const message =
+      typeof err?.message === 'string' && err.message.trim()
+        ? err.message.trim()
+        : 'Failed to move client Drive folder.';
+    console.error(
+      `[drive-move-client] step=${step} clientId=${clientId || 'none'} toBranchId=${
+        toBranchId || currentBranchId || 'none'
+      } error=${message}`
+    );
+    sendJson(res, 502, { error: message, step });
   }
 }

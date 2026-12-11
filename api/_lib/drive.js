@@ -12,15 +12,34 @@ const EXTENSION_BY_MIME = {
   'application/pdf': '.pdf',
 };
 
-let cachedRootFolderId = null;
-let pendingRootFolderPromise = null;
+export class DriveStepError extends Error {
+  constructor(step, message, cause) {
+    super(message);
+    this.name = 'DriveStepError';
+    this.step = step;
+    this.statusCode = cause?.code || cause?.status || 502;
+    this.cause = cause;
+  }
+}
 
-// Cache folder IDs keyed by `${parentId}::${folderName}` and deduplicate concurrent lookups
-const folderIdCache = new Map();
-const pendingFolderPromises = new Map();
+function formatGoogleApiError(err, fallback) {
+  if (err instanceof DriveStepError) {
+    return err.message;
+  }
+  const apiMessage =
+    err?.response?.data?.error?.message ||
+    err?.errors?.[0]?.message ||
+    err?.message;
+  if (typeof apiMessage === 'string' && apiMessage.trim()) {
+    return apiMessage.replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [redacted]').trim();
+  }
+  return fallback;
+}
 
-// Serialize name-check + upload per target category folder to prevent race-condition duplicates
-const folderUploadQueues = new Map();
+function isNotFoundDriveError(err) {
+  const code = err?.code || err?.status || err?.response?.status;
+  return Number(code) === 404;
+}
 
 function escapeDriveQueryValue(value) {
   return String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
@@ -136,21 +155,31 @@ async function findExistingRootFolderId() {
     return cachedRootFolderId;
   }
 
-  const drive = getDriveClient();
-  const listRes = await drive.files.list({
-    q: `name = '${escapeDriveQueryValue(
-      ROOT_FOLDER_NAME
-    )}' and mimeType = '${FOLDER_MIME_TYPE}' and trashed = false`,
-    fields: 'files(id, name)',
-    pageSize: 1,
-    spaces: 'drive',
-  });
+  try {
+    const drive = getDriveClient();
+    const listRes = await drive.files.list({
+      q: `name = '${escapeDriveQueryValue(
+        ROOT_FOLDER_NAME
+      )}' and mimeType = '${FOLDER_MIME_TYPE}' and trashed = false`,
+      fields: 'files(id, name)',
+      pageSize: 1,
+      spaces: 'drive',
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+    });
 
-  const existingId = listRes.data?.files?.[0]?.id || null;
-  if (existingId) {
-    cachedRootFolderId = existingId;
+    const existingId = listRes.data?.files?.[0]?.id || null;
+    if (existingId) {
+      cachedRootFolderId = existingId;
+    }
+    return existingId;
+  } catch (err) {
+    throw new DriveStepError(
+      'find_root',
+      formatGoogleApiError(err, 'Failed to locate "Global Ties Files" root folder.'),
+      err
+    );
   }
-  return existingId;
 }
 
 /**
@@ -172,22 +201,32 @@ export async function getRootFolderId() {
       return existingId;
     }
 
-    const drive = getDriveClient();
-    const createRes = await drive.files.create({
-      requestBody: {
-        name: ROOT_FOLDER_NAME,
-        mimeType: FOLDER_MIME_TYPE,
-      },
-      fields: 'id',
-    });
+    try {
+      const drive = getDriveClient();
+      const createRes = await drive.files.create({
+        requestBody: {
+          name: ROOT_FOLDER_NAME,
+          mimeType: FOLDER_MIME_TYPE,
+        },
+        fields: 'id',
+        supportsAllDrives: true,
+      });
 
-    const createdId = createRes.data?.id;
-    if (!createdId) {
-      throw new Error('Failed to create root Drive folder.');
+      const createdId = createRes.data?.id;
+      if (!createdId) {
+        throw new Error('Drive API did not return an ID for the root folder.');
+      }
+
+      cachedRootFolderId = createdId;
+      return createdId;
+    } catch (err) {
+      if (err instanceof DriveStepError) throw err;
+      throw new DriveStepError(
+        'find_root',
+        formatGoogleApiError(err, 'Failed to create "Global Ties Files" root folder.'),
+        err
+      );
     }
-
-    cachedRootFolderId = createdId;
-    return createdId;
   })();
 
   try {
@@ -201,7 +240,7 @@ export async function getRootFolderId() {
  * Finds or creates a subfolder with `folderName` directly under `parentId`.
  * Deduplicates concurrent lookups and caches folder IDs in memory.
  */
-async function findOrCreateSubfolder(parentId, folderName) {
+async function findOrCreateSubfolder(parentId, folderName, stepName = 'find_branch') {
   const cacheKey = `${parentId}::${folderName}`;
   const cached = folderIdCache.get(cacheKey);
   if (cached) {
@@ -214,46 +253,58 @@ async function findOrCreateSubfolder(parentId, folderName) {
   }
 
   const task = (async () => {
-    const drive = getDriveClient();
-    const listRes = await drive.files.list({
-      q: `name = '${escapeDriveQueryValue(
-        folderName
-      )}' and mimeType = '${FOLDER_MIME_TYPE}' and '${escapeDriveQueryValue(
-        parentId
-      )}' in parents and trashed = false`,
-      fields: 'files(id, name)',
-      pageSize: 1,
-      spaces: 'drive',
-    });
+    try {
+      const drive = getDriveClient();
+      const listRes = await drive.files.list({
+        q: `name = '${escapeDriveQueryValue(
+          folderName
+        )}' and mimeType = '${FOLDER_MIME_TYPE}' and '${escapeDriveQueryValue(
+          parentId
+        )}' in parents and trashed = false`,
+        fields: 'files(id, name)',
+        pageSize: 1,
+        spaces: 'drive',
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
 
-    const existingId = listRes.data?.files?.[0]?.id;
-    if (existingId) {
+      const existingId = listRes.data?.files?.[0]?.id;
+      if (existingId) {
+        if (folderIdCache.size >= MAX_FOLDER_CACHE) {
+          folderIdCache.clear();
+        }
+        folderIdCache.set(cacheKey, existingId);
+        return existingId;
+      }
+
+      const createRes = await drive.files.create({
+        requestBody: {
+          name: folderName,
+          mimeType: FOLDER_MIME_TYPE,
+          parents: [parentId],
+        },
+        fields: 'id',
+        supportsAllDrives: true,
+      });
+
+      const createdId = createRes.data?.id;
+      if (!createdId) {
+        throw new Error(`Drive API did not return an ID for folder "${folderName}".`);
+      }
+
       if (folderIdCache.size >= MAX_FOLDER_CACHE) {
         folderIdCache.clear();
       }
-      folderIdCache.set(cacheKey, existingId);
-      return existingId;
+      folderIdCache.set(cacheKey, createdId);
+      return createdId;
+    } catch (err) {
+      if (err instanceof DriveStepError) throw err;
+      throw new DriveStepError(
+        stepName,
+        formatGoogleApiError(err, `Failed to access Drive folder "${folderName}".`),
+        err
+      );
     }
-
-    const createRes = await drive.files.create({
-      requestBody: {
-        name: folderName,
-        mimeType: FOLDER_MIME_TYPE,
-        parents: [parentId],
-      },
-      fields: 'id',
-    });
-
-    const createdId = createRes.data?.id;
-    if (!createdId) {
-      throw new Error('Failed to create Drive subfolder.');
-    }
-
-    if (folderIdCache.size >= MAX_FOLDER_CACHE) {
-      folderIdCache.clear();
-    }
-    folderIdCache.set(cacheKey, createdId);
-    return createdId;
   })();
 
   pendingFolderPromises.set(cacheKey, task);
@@ -272,15 +323,15 @@ async function getClientParentFolderId(familyId, familyName, branchFolderName = 
   const rootFolderId = await getRootFolderId();
   const cleanBranchName = sanitizeDriveName(branchFolderName, MAX_NAME_LENGTH);
   const baseFolderId = cleanBranchName
-    ? await findOrCreateSubfolder(rootFolderId, cleanBranchName)
+    ? await findOrCreateSubfolder(rootFolderId, cleanBranchName, 'find_branch')
     : rootFolderId;
 
   if (familyId && familyName) {
     if (!VALID_ID_REGEX.test(familyId)) {
-      throw new Error('Invalid family identifier.');
+      throw new DriveStepError('find_branch', 'Invalid family identifier.');
     }
     const familyFolderName = buildFamilyFolderName(familyName, familyId);
-    return findOrCreateSubfolder(baseFolderId, familyFolderName);
+    return findOrCreateSubfolder(baseFolderId, familyFolderName, 'find_branch');
   }
   return baseFolderId;
 }
@@ -302,7 +353,7 @@ export async function getCategoryFolderId(
   branchFolderName = ''
 ) {
   if (typeof clientId !== 'string' || !VALID_ID_REGEX.test(clientId)) {
-    throw new Error('Invalid client identifier.');
+    throw new DriveStepError('find_client', 'Invalid client identifier.');
   }
 
   const parentFolderId = await getClientParentFolderId(
@@ -311,10 +362,14 @@ export async function getCategoryFolderId(
     branchFolderName
   );
   const clientFolderName = buildClientFolderName(clientName, clientId);
-  const clientFolderId = await findOrCreateSubfolder(parentFolderId, clientFolderName);
+  const clientFolderId = await findOrCreateSubfolder(
+    parentFolderId,
+    clientFolderName,
+    'find_client'
+  );
 
   const categoryFolderName = resolveCategoryFolderName(category);
-  return findOrCreateSubfolder(clientFolderId, categoryFolderName);
+  return findOrCreateSubfolder(clientFolderId, categoryFolderName, 'find_client');
 }
 
 /**
@@ -340,6 +395,8 @@ export async function resolveUniqueCategoryFileName(folderId, category, mimeType
       pageSize: 1000,
       pageToken,
       spaces: 'drive',
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
     });
 
     const files = res.data?.files;
@@ -374,8 +431,8 @@ export async function resolveUniqueCategoryFileName(folderId, category, mimeType
 }
 
 /**
- * Checks whether any parent in `parents` descends from `rootFolderId` (up to 4 hops),
- * handling root -> client, root -> branch/family -> client, and root -> branch -> family -> client.
+ * Checks whether any parent in `parents` descends from `rootFolderId` (up to 6 hops),
+ * used only as a preference tie-breaker when multiple folders share the exact name.
  */
 async function isDescendantOfRoot(drive, parents, rootFolderId, parentCache) {
   const visited = new Set();
@@ -389,7 +446,7 @@ async function isDescendantOfRoot(drive, parents, rootFolderId, parentCache) {
     if (id === rootFolderId) {
       return true;
     }
-    if (depth >= 4) {
+    if (depth >= 6) {
       continue;
     }
 
@@ -399,6 +456,7 @@ async function isDescendantOfRoot(drive, parents, rootFolderId, parentCache) {
         const meta = await drive.files.get({
           fileId: id,
           fields: 'id, parents, trashed',
+          supportsAllDrives: true,
         });
         nextParents =
           meta.data?.trashed === true || !Array.isArray(meta.data?.parents)
@@ -424,18 +482,85 @@ async function isDescendantOfRoot(drive, parents, rootFolderId, parentCache) {
 }
 
 /**
- * Moves a Drive folder `folderId` named `folderName` cleanly under `targetParentId`
- * via `files.update` (`addParents` / `removeParents`) without copying or deleting.
+ * Searches the entire app-accessible Drive tree (no parent filter) for folders
+ * with `folderName` (`mimeType = folder`, `trashed = false`).
  */
-async function reparentDriveFolder(
-  drive,
-  folder,
-  folderName,
-  targetParentId
-) {
+async function listFoldersByNameNoParentFilter(drive, folderName, stepName = 'find_client') {
+  const matches = [];
+  let pageToken;
+
+  try {
+    do {
+      const listRes = await drive.files.list({
+        q: `name = '${escapeDriveQueryValue(
+          folderName
+        )}' and mimeType = '${FOLDER_MIME_TYPE}' and trashed = false`,
+        fields: 'nextPageToken, files(id, name, parents)',
+        pageSize: 100,
+        pageToken,
+        spaces: 'drive',
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
+
+      const files = Array.isArray(listRes.data?.files) ? listRes.data.files : [];
+      matches.push(...files);
+      pageToken = listRes.data?.nextPageToken || undefined;
+    } while (pageToken);
+
+    return matches;
+  } catch (err) {
+    throw new DriveStepError(
+      stepName,
+      formatGoogleApiError(err, `Failed to search for Drive folder "${folderName}".`),
+      err
+    );
+  }
+}
+
+/**
+ * Picks the best matching folder to move:
+ * prefers folders under `rootFolderId` whose parent is not `targetParentId`,
+ * then any folder whose parent is not `targetParentId`, and otherwise the first match.
+ */
+async function pickBestFolderToMove(drive, rootFolderId, matches, targetParentId) {
+  if (matches.length <= 1) {
+    return matches[0] || null;
+  }
+
+  const notInDest = matches.filter((f) => {
+    const parents = Array.isArray(f.parents) ? f.parents : [];
+    return !(parents.includes(targetParentId) && parents.length === 1);
+  });
+
+  const pool = notInDest.length > 0 ? notInDest : matches;
+  if (pool.length === 1) {
+    return pool[0];
+  }
+
+  const parentCache = new Map();
+  for (const folder of pool) {
+    const parents = Array.isArray(folder.parents) ? folder.parents : [];
+    if (await isDescendantOfRoot(drive, parents, rootFolderId, parentCache)) {
+      return folder;
+    }
+  }
+
+  return pool[0];
+}
+
+/**
+ * Moves a Drive folder `folder.id` named `folderName` cleanly under `targetParentId`
+ * via `files.update` (`addParents` / `removeParents`, `supportsAllDrives: true`)
+ * without copying or deleting, and updates `folderIdCache`.
+ */
+async function reparentDriveFolder(drive, folder, folderName, targetParentId) {
   const currentParents = Array.isArray(folder.parents) ? folder.parents : [];
 
   if (currentParents.includes(targetParentId) && currentParents.length === 1) {
+    if (folderIdCache.size >= MAX_FOLDER_CACHE) {
+      folderIdCache.clear();
+    }
     folderIdCache.set(`${targetParentId}::${folderName}`, folder.id);
     return {
       moved: false,
@@ -449,6 +574,7 @@ async function reparentDriveFolder(
   const updateParams = {
     fileId: folder.id,
     fields: 'id, parents',
+    supportsAllDrives: true,
   };
   if (!currentParents.includes(targetParentId)) {
     updateParams.addParents = targetParentId;
@@ -457,7 +583,15 @@ async function reparentDriveFolder(
     updateParams.removeParents = parentsToRemove.join(',');
   }
 
-  await drive.files.update(updateParams);
+  try {
+    await drive.files.update(updateParams);
+  } catch (err) {
+    throw new DriveStepError(
+      'move',
+      formatGoogleApiError(err, `Failed to move Drive folder "${folderName}".`),
+      err
+    );
+  }
 
   // Refresh cached Drive folder IDs in memory
   for (const oldParentId of parentsToRemove) {
@@ -476,39 +610,6 @@ async function reparentDriveFolder(
 }
 
 /**
- * Finds existing Drive folders matching `folderName` whose ancestor chain reaches
- * `rootFolderId` (including legacy folders placed directly under "Global Ties Files").
- */
-async function findRootDescendantFoldersByName(drive, rootFolderId, folderName) {
-  const candidatesRes = await drive.files.list({
-    q: `name = '${escapeDriveQueryValue(
-      folderName
-    )}' and mimeType = '${FOLDER_MIME_TYPE}' and trashed = false`,
-    fields: 'files(id, name, parents)',
-    pageSize: 50,
-    spaces: 'drive',
-  });
-
-  const candidates = Array.isArray(candidatesRes.data?.files)
-    ? candidatesRes.data.files
-    : [];
-
-  if (candidates.length === 0) {
-    return [];
-  }
-
-  const parentCache = new Map();
-  const matchingFolders = [];
-  for (const folder of candidates) {
-    const parents = Array.isArray(folder.parents) ? folder.parents : [];
-    if (await isDescendantOfRoot(drive, parents, rootFolderId, parentCache)) {
-      matchingFolders.push(folder);
-    }
-  }
-  return matchingFolders;
-}
-
-/**
  * Moves an existing family folder ("<Family Name> - <first 6 of familyId>") under a target branch
  * folder inside "Global Ties Files" using `files.update` (`addParents` / `removeParents`),
  * preserving all nested client folders and documents without copying or deleting.
@@ -519,49 +620,63 @@ export async function moveFamilyFolderInDrive({
   branchFolderName = '',
 }) {
   if (typeof familyId !== 'string' || !VALID_ID_REGEX.test(familyId)) {
-    throw new Error('Invalid family identifier.');
+    throw new DriveStepError('find_branch', 'Invalid family identifier.');
   }
 
-  const rootFolderId = await findExistingRootFolderId();
-  if (!rootFolderId) {
-    return { moved: false, reason: 'no_folder' };
+  const executeMove = async () => {
+    const drive = getDriveClient();
+    const rootFolderId = await getRootFolderId();
+
+    const cleanBranchName = sanitizeDriveName(branchFolderName, MAX_NAME_LENGTH);
+    const targetParentId = cleanBranchName
+      ? await findOrCreateSubfolder(rootFolderId, cleanBranchName, 'find_branch')
+      : rootFolderId;
+
+    const familyFolderName = buildFamilyFolderName(familyName, familyId);
+    const matchingFolders = await listFoldersByNameNoParentFilter(
+      drive,
+      familyFolderName,
+      'find_client'
+    );
+
+    if (matchingFolders.length === 0) {
+      return { moved: false, reason: 'no_folder' };
+    }
+
+    const existingFolder = await pickBestFolderToMove(
+      drive,
+      rootFolderId,
+      matchingFolders,
+      targetParentId
+    );
+    if (!existingFolder) {
+      return { moved: false, reason: 'no_folder' };
+    }
+
+    return reparentDriveFolder(
+      drive,
+      existingFolder,
+      familyFolderName,
+      targetParentId
+    );
+  };
+
+  try {
+    return await executeMove();
+  } catch (err) {
+    if (isNotFoundDriveError(err?.cause || err)) {
+      clearDriveFolderCache();
+      return executeMove();
+    }
+    throw err;
   }
-
-  const drive = getDriveClient();
-  const familyFolderName = buildFamilyFolderName(familyName, familyId);
-  const matchingFolders = await findRootDescendantFoldersByName(
-    drive,
-    rootFolderId,
-    familyFolderName
-  );
-
-  if (matchingFolders.length === 0) {
-    return { moved: false, reason: 'no_folder' };
-  }
-
-  const cleanBranchName = sanitizeDriveName(branchFolderName, MAX_NAME_LENGTH);
-  const targetParentId = cleanBranchName
-    ? await findOrCreateSubfolder(rootFolderId, cleanBranchName)
-    : rootFolderId;
-
-  const existingFolder =
-    matchingFolders.find((f) => {
-      const parents = Array.isArray(f.parents) ? f.parents : [];
-      return !parents.includes(targetParentId);
-    }) || matchingFolders[0];
-
-  return reparentDriveFolder(
-    drive,
-    existingFolder,
-    familyFolderName,
-    targetParentId
-  );
 }
 
 /**
  * Moves an existing client folder ("<Client Name> - <first 6 of clientId>") between
  * branch folders, family folders, or legacy root placement under "Global Ties Files"
- * using `files.update` (`addParents` / `removeParents`) without copying or deleting files.
+ * using `files.update` (`addParents` / `removeParents`, `supportsAllDrives: true`)
+ * without copying or deleting files.
  */
 export async function moveClientFolderInDrive({
   clientId,
@@ -571,55 +686,73 @@ export async function moveClientFolderInDrive({
   branchFolderName = '',
 }) {
   if (typeof clientId !== 'string' || !VALID_ID_REGEX.test(clientId)) {
-    throw new Error('Invalid client identifier.');
+    throw new DriveStepError('find_client', 'Invalid client identifier.');
   }
   if (familyId && !VALID_ID_REGEX.test(familyId)) {
-    throw new Error('Invalid family identifier.');
+    throw new DriveStepError('find_branch', 'Invalid family identifier.');
   }
 
-  const rootFolderId = await findExistingRootFolderId();
-  if (!rootFolderId) {
-    return { moved: false, reason: 'no_folder' };
+  const executeMove = async () => {
+    const drive = getDriveClient();
+
+    // 1. find_root: Find or create "Global Ties Files"
+    const rootFolderId = await getRootFolderId();
+
+    // 2. find_branch: Find or create destination branch folder (and family subfolder if applicable)
+    const cleanBranchName = sanitizeDriveName(branchFolderName, MAX_NAME_LENGTH);
+    const baseFolderId = cleanBranchName
+      ? await findOrCreateSubfolder(rootFolderId, cleanBranchName, 'find_branch')
+      : rootFolderId;
+
+    const targetParentId =
+      familyId && familyName
+        ? await findOrCreateSubfolder(
+            baseFolderId,
+            buildFamilyFolderName(familyName, familyId),
+            'find_branch'
+          )
+        : baseFolderId;
+
+    // 3. find_client: Search the whole app-created tree with no parent filter
+    const clientFolderName = buildClientFolderName(clientName, clientId);
+    const matchingFolders = await listFoldersByNameNoParentFilter(
+      drive,
+      clientFolderName,
+      'find_client'
+    );
+
+    if (matchingFolders.length === 0) {
+      return { moved: false, reason: 'no_folder' };
+    }
+
+    const existingFolder = await pickBestFolderToMove(
+      drive,
+      rootFolderId,
+      matchingFolders,
+      targetParentId
+    );
+    if (!existingFolder) {
+      return { moved: false, reason: 'no_folder' };
+    }
+
+    // 4. move: Reparent via files.update (addParents / removeParents, supportsAllDrives: true)
+    return reparentDriveFolder(
+      drive,
+      existingFolder,
+      clientFolderName,
+      targetParentId
+    );
+  };
+
+  try {
+    return await executeMove();
+  } catch (err) {
+    if (isNotFoundDriveError(err?.cause || err)) {
+      clearDriveFolderCache();
+      return executeMove();
+    }
+    throw err;
   }
-
-  const drive = getDriveClient();
-  const clientFolderName = buildClientFolderName(clientName, clientId);
-  const matchingFolders = await findRootDescendantFoldersByName(
-    drive,
-    rootFolderId,
-    clientFolderName
-  );
-
-  if (matchingFolders.length === 0) {
-    return { moved: false, reason: 'no_folder' };
-  }
-
-  const cleanBranchName = sanitizeDriveName(branchFolderName, MAX_NAME_LENGTH);
-  const baseFolderId = cleanBranchName
-    ? await findOrCreateSubfolder(rootFolderId, cleanBranchName)
-    : rootFolderId;
-
-  const targetParentId =
-    familyId && familyName
-      ? await findOrCreateSubfolder(
-          baseFolderId,
-          buildFamilyFolderName(familyName, familyId)
-        )
-      : baseFolderId;
-
-  // Prefer a folder not already under targetParentId if multiple existed
-  const existingFolder =
-    matchingFolders.find((f) => {
-      const parents = Array.isArray(f.parents) ? f.parents : [];
-      return !parents.includes(targetParentId);
-    }) || matchingFolders[0];
-
-  return reparentDriveFolder(
-    drive,
-    existingFolder,
-    clientFolderName,
-    targetParentId
-  );
 }
 
 /**

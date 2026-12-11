@@ -108,10 +108,6 @@ export function MoveClientBranchModal({
         (d) => (d.data() as { clientId?: unknown }).clientId === client.id
       );
 
-      const hasDriveDocs = matchingDocs.some(
-        (d) => (d.data() as { storageType?: unknown }).storageType === 'drive'
-      );
-
       // Prepare batch updates capped at <= 380 operations per batch
       let batch = writeBatch(db);
       let opsInBatch = 0;
@@ -194,35 +190,39 @@ export function MoveClientBranchModal({
       }
 
       // Move Google Drive folder into target branch via /api/drive-move-client with toBranchId
-      let toastResult: MoveBranchToastResult = {
-        type: 'success',
-        message: `Moved "${client.name}" to ${selectedTarget.name}.`,
-      };
-
-      if (canMoveDriveFolder || hasDriveDocs) {
-        try {
-          const driveOutcome = await moveClientDriveFolderApi({
-            clientId: client.id,
-            clientName: client.name,
-            familyId: '',
-            familyName: '',
-            toBranchId: selectedTarget.id,
-          });
-          if (driveOutcome.moved) {
-            toastResult = {
-              type: 'success',
-              message: `Moved "${client.name}" and Google Drive folder to ${selectedTarget.name}.`,
-            };
-          }
-        } catch (driveErr) {
+      let toastResult: MoveBranchToastResult;
+      try {
+        const driveOutcome = await moveClientDriveFolderApi({
+          clientId: client.id,
+          clientName: client.name,
+          familyId: '',
+          familyName: '',
+          toBranchId: selectedTarget.id,
+        });
+        if (driveOutcome.moved) {
           toastResult = {
-            type: 'error',
-            message:
-              driveErr instanceof Error
-                ? `Client records moved to ${selectedTarget.name}, but Drive folder move failed: ${driveErr.message}`
-                : `Client records moved to ${selectedTarget.name}, but the Google Drive folder could not be moved.`,
+            type: 'success',
+            message: `Moved "${client.name}" and Google Drive folder to ${selectedTarget.name}.`,
+          };
+        } else if (driveOutcome.reason === 'already_in_target') {
+          toastResult = {
+            type: 'success',
+            message: `Moved "${client.name}" to ${selectedTarget.name}. Google Drive folder is already there.`,
+          };
+        } else {
+          toastResult = {
+            type: 'success',
+            message: `Moved "${client.name}" to ${selectedTarget.name}. No Drive files to move.`,
           };
         }
+      } catch (driveErr) {
+        toastResult = {
+          type: 'error',
+          message:
+            driveErr instanceof Error
+              ? `Client records moved to ${selectedTarget.name}, but Drive move failed: ${driveErr.message}`
+              : `Client records moved to ${selectedTarget.name}, but the Google Drive folder could not be moved.`,
+        };
       }
 
       // Write audit log entry

@@ -109,8 +109,16 @@ service cloud.firestore {
         request.resource.data.createdBy == resource.data.createdBy &&
         request.resource.data.updatedAt == request.time &&
         request.resource.data.updatedBy == myEmail() &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['familyName', 'memberCount', 'updatedAt', 'updatedBy']) &&
-        (can('clients', 'add') || can('clients', 'edit') || can('clients', 'delete'));
+        (
+          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['familyName', 'memberCount', 'updatedAt', 'updatedBy']) &&
+            (can('clients', 'add') || can('clients', 'edit') || can('clients', 'delete'))) ||
+          (isSuperAdmin() &&
+            (!('branchId' in resource.data) || resource.data.branchId == '') &&
+            request.resource.data.branchId is string &&
+            request.resource.data.branchId.size() >= 1 &&
+            request.resource.data.branchId.size() <= 128 &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['branchId', 'updatedAt', 'updatedBy']))
+        );
       allow delete: if isValidId(id) && (can('clients', 'edit') || can('clients', 'delete'));
     }
     match /ledger/{id} {

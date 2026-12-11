@@ -42,6 +42,10 @@ function formatActionLabel(action: string): string {
       return 'Enabled branch';
     case 'moved_client_branch':
       return 'Moved client branch';
+    case 'assigned_user_branches':
+      return 'Assigned user branches';
+    case 'assigned_branch_data':
+      return 'Assigned branch data';
     case 'added_client':
       return 'Added client';
     case 'updated_client':

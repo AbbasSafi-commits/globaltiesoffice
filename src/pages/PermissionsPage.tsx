@@ -9,6 +9,11 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import { ActivityLog } from '../components/permissions/ActivityLog';
+import { AssignBranchDataTab } from '../components/permissions/AssignBranchDataTab';
+import {
+  AssignUserBranchesModal,
+  AssignUserBranchesTarget,
+} from '../components/permissions/AssignUserBranchesModal';
 import { EditPermissionsModal } from '../components/permissions/EditPermissionsModal';
 import { InviteModal } from '../components/permissions/InviteModal';
 import { UserTable } from '../components/permissions/UserTable';
@@ -17,7 +22,7 @@ import { StaffProfile, useAuth } from '../context/AuthContext';
 import { useBranch } from '../context/BranchContext';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 
-type ActiveTab = 'users' | 'activity';
+type ActiveTab = 'users' | 'activity' | 'assign_data';
 
 interface ToastState {
   id: number;
@@ -45,6 +50,8 @@ export function PermissionsPage() {
 
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [editingUser, setEditingUser] = useState<StaffProfile | null>(null);
+  const [assignBranchesTarget, setAssignBranchesTarget] =
+    useState<AssignUserBranchesTarget | null>(null);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
   const [processingAction, setProcessingAction] = useState(false);
 
@@ -202,7 +209,7 @@ export function PermissionsPage() {
           </p>
         </div>
 
-        <div className="inline-flex items-center gap-1 p-1 bg-slate-100 border border-slate-200/80 rounded-lg self-start sm:self-auto">
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 border border-slate-200/80 rounded-lg self-start sm:self-auto">
           <button
             type="button"
             onClick={() => setActiveTab('users')}
@@ -225,6 +232,17 @@ export function PermissionsPage() {
           >
             Activity Log
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('assign_data')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+              activeTab === 'assign_data'
+                ? 'bg-white text-primary shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Assign Existing Data
+          </button>
         </div>
       </div>
 
@@ -239,11 +257,25 @@ export function PermissionsPage() {
           currentUserEmail={currentUserEmail}
           onInviteClick={() => setShowInviteModal(true)}
           onEditClick={(u) => setEditingUser(u)}
+          onAssignBranchesClick={(u) =>
+            setAssignBranchesTarget({ mode: 'single', user: u })
+          }
+          onBulkAssignBranchesClick={(unassigned) =>
+            setAssignBranchesTarget({ mode: 'bulk', users: unassigned })
+          }
           onToggleActiveClick={handleToggleActiveClick}
           onDeleteClick={(u) => setConfirmAction({ type: 'delete', user: u })}
         />
-      ) : (
+      ) : activeTab === 'activity' ? (
         <ActivityLog branches={allBranches} />
+      ) : (
+        <AssignBranchDataTab
+          branches={allBranches}
+          currentBranchId={currentBranch?.id}
+          currentUserEmail={currentUserEmail}
+          onSuccess={(msg) => showToast('success', msg)}
+          onError={(msg) => showToast('error', msg)}
+        />
       )}
 
       {/* Invite User Modal */}
@@ -266,6 +298,19 @@ export function PermissionsPage() {
           branches={allBranches}
           currentBranchId={currentBranch?.id}
           onClose={() => setEditingUser(null)}
+          onSuccess={(msg) => showToast('success', msg)}
+          onError={(msg) => showToast('error', msg)}
+        />
+      )}
+
+      {/* Assign Branches Modal */}
+      {assignBranchesTarget && (
+        <AssignUserBranchesModal
+          target={assignBranchesTarget}
+          currentUserEmail={currentUserEmail}
+          branches={allBranches}
+          currentBranchId={currentBranch?.id}
+          onClose={() => setAssignBranchesTarget(null)}
           onSuccess={(msg) => showToast('success', msg)}
           onError={(msg) => showToast('error', msg)}
         />
